@@ -150,6 +150,80 @@ class StoryMixTests(unittest.TestCase):
         self.assertGreater(report["dialogue_gain_db"], 20)
         self.assertTrue(-18.5 <= report["loudness_lufs"] <= -11.5, report)
 
+    def mix_with_middle_line_at(self, db: float):
+        clips, _ = audio.fallback_clips(self.story, tts="formant")
+        clips[1] = clips[1] * 10 ** (db / 20)
+        voice, timed = audio.assemble_clips(self.story, clips)
+        timeline, track = audio.build_timeline(self.story, voice, timed, {"mode": "clips"})
+        final, report = mix.mix_story(track, timeline)
+        return timeline, track, final, report
+
+    def test_a_quiet_character_is_lifted_back_over_the_effects(self):
+        _, _, _, even = self.mix_with_middle_line_at(0)
+        self.assertEqual([row["gain_db"] for row in even["line_balance"]], [0.0, 0.0, 0.0])
+        self.assertEqual(even["quiet_lines"], [])
+        _, _, final, quiet = self.mix_with_middle_line_at(-20)
+        middle = quiet["line_balance"][1]
+        self.assertAlmostEqual(middle["gain_db"], 20 - mix.LINE_WINDOW_DB, delta=1.5)
+        self.assertEqual(quiet["line_balance"][0]["gain_db"], 0.0)
+        # Before level matching this line sat about 15 dB under the effects.
+        self.assertGreater(middle["voice_over_effects_db"], -1.0)
+        self.assertGreater(middle["voice_over_effects_db"],
+                           even["line_balance"][1]["voice_over_effects_db"]
+                           - mix.LINE_WINDOW_DB - 1.5)
+        self.assertEqual(quiet["worst_line"], 2)
+        self.assertEqual(quiet["worst_line_voice_over_effects_db"],
+                         middle["voice_over_effects_db"])
+        self.assertEqual(quiet["quiet_lines"], [])
+        self.assertLessEqual(float(np.max(np.abs(final))), mix.CEILING + 1e-6)
+
+    def test_a_line_beyond_the_boost_limit_is_flagged_and_still_ducks_the_bed(self):
+        timeline, track, _, report = self.mix_with_middle_line_at(-40)
+        self.assertEqual(report["line_balance"][1]["gain_db"], mix.LINE_MAX_BOOST_DB)
+        self.assertEqual(report["quiet_lines"], [2])
+        self.assertEqual(report["worst_line"], 2)
+        line = timeline["lines"][1]
+        mid = slice(int((line["start"] + 0.2) * SR), int((line["end"] - 0.2) * SR))
+        level_only = mix.speech_envelope(track)
+        with_lines = mix.speech_envelope(track, lines=timeline["lines"])
+        self.assertLess(float(level_only[mid].mean()), 0.1, "the detector misses the line")
+        self.assertGreater(float(with_lines[mid].min()), 0.95)
+        outside = slice(int((timeline["lines"][-1]["end"] + 0.8) * SR), len(track))
+        self.assertLess(float(with_lines[outside].max()), 0.05)
+
+    def test_a_loud_character_is_pulled_down(self):
+        _, _, _, report = self.mix_with_middle_line_at(20)
+        self.assertAlmostEqual(report["line_balance"][1]["gain_db"],
+                               -min(mix.LINE_MAX_CUT_DB, 20 - mix.LINE_WINDOW_DB), delta=1.5)
+        self.assertEqual(report["quiet_lines"], [])
+
+    def test_line_levels_are_measured_per_line(self):
+        voice = np.concatenate([tone(1.0, 300, 0.5), silence(0.5), tone(1.0, 300, 0.05)])
+        lines = [{"index": 1, "start": 0.0, "end": 1.0}, {"index": 2, "start": 1.5, "end": 2.5},
+                 {"index": 3, "start": 1.2, "end": 1.4}]
+        levels = mix.line_levels(voice, lines)
+        self.assertAlmostEqual(levels[0] - levels[1], 20.0, delta=0.5)
+        self.assertIsNone(levels[2])
+        # Two lines 20 dB apart end up one window either side of their midpoint.
+        matched, gains, quiet = mix.match_line_levels(voice, lines[:2])
+        self.assertAlmostEqual(gains[0], -4.0, delta=0.3)
+        self.assertAlmostEqual(gains[1], 4.0, delta=0.3)
+        self.assertEqual(quiet, [])
+        after = mix.line_levels(matched, lines[:2])
+        self.assertAlmostEqual(after[0] - after[1], 2 * mix.LINE_WINDOW_DB, delta=0.5)
+        close = np.concatenate([tone(1.0, 300, 0.5), silence(0.5), tone(1.0, 300, 0.3)])
+        same, gains, _ = mix.match_line_levels(close, lines[:2])
+        self.assertEqual(gains, [0.0, 0.0])
+        self.assertTrue(np.array_equal(same, close))
+
+    def test_report_carries_upstream_clipping_separately(self):
+        timeline = dict(self.timeline, voice={"source_clipped_samples": 321})
+        _, report = mix.mix_story(self.track, timeline)
+        self.assertEqual(report["source_clipped_samples"], 321)
+        self.assertEqual(report["clipped_samples"], 0)
+        _, clean = mix.mix_story(self.track, self.timeline)
+        self.assertEqual(clean["source_clipped_samples"], 0)
+
     def test_stinger_is_placed_on_its_cue(self):
         _, shots = mix.build_effects(self.timeline)
         hit = [c for c in self.timeline["sfx_cues"] if c["name"] == "heavy_hit"][0]

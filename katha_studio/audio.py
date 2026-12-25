@@ -23,31 +23,66 @@ import numpy as np
 from scipy import ndimage, signal
 
 from . import script as script_mod
-from .util import StudioError, require_tool, run, write_json
+from . import sfx as sfx_mod
+from .util import StudioError, ffprobe, require_tool, run, write_json
 
 SR = 44100
-TIMELINE_SCHEMA = "katha.timeline/1"
+TIMELINE_SCHEMA = "katha.timeline/2"
 AUDIO_EXTS = (".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aiff", ".aif")
 
 LEAD_IN = 0.45
 TAIL = 1.1
 DEFAULT_GAP = 0.42
 SCENE_GAP = 0.2
+AFTER_LINE_DELAY = 0.12   # an `after_line` cue starts this long after the speech ends
+
+# Limits sized for shorts: a whole voiceover, and one per-line clip.
+MAX_TAKE_S = 600.0
+MAX_CLIP_S = 120.0
+MIN_LEVEL = 0.003         # about -50 dBFS RMS; below this a file holds no usable voice
+MIN_VOICED_S = 0.08
+MIN_LINE_S = 0.05
+VOICE_PEAK = 0.98         # the dialogue track is scaled under this before 16-bit export
 
 
 # --- file io ----------------------------------------------------------------
 
-def load_audio(path, sr: int = SR) -> np.ndarray:
-    """Decode any ffmpeg-readable file to mono float32 at `sr`."""
+def probe_duration(path) -> float | None:
+    """Container duration in seconds, or None when ffprobe cannot tell."""
+    try:
+        value = float(ffprobe(path).get("format", {}).get("duration"))
+    except (StudioError, TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def load_audio(path, sr: int = SR, max_seconds: float | None = None) -> np.ndarray:
+    """Decode any ffmpeg-readable file to mono float32 at `sr`.
+
+    The whole file is held in memory, so callers that read creator files pass
+    `max_seconds`; a longer file is refused before it is decoded.
+    """
     path = Path(path)
     if not path.is_file():
         raise StudioError(f"audio file not found: {path}")
     require_tool("ffmpeg")
-    proc = run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-vn", "-ac", "1",
-                "-ar", str(sr), "-f", "f32le", "-"])
+    cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-vn", "-ac", "1",
+           "-ar", str(sr), "-f", "f32le"]
+    if max_seconds is not None:
+        too_long = StudioError(
+            f"{path.name} is longer than {max_seconds / 60:.0f} minutes; this studio makes "
+            f"shorts, so trim the recording first")
+        duration = probe_duration(path)
+        if duration is not None and duration > max_seconds:
+            raise too_long
+        # The header can be wrong or missing, so the decode itself is bounded too.
+        cmd += ["-t", f"{max_seconds + 1:.3f}"]
+    proc = run(cmd + ["-"])
     data = np.frombuffer(proc.stdout, dtype="<f4").astype(np.float32)
     if data.size == 0:
         raise StudioError(f"no audio samples decoded from {path}")
+    if max_seconds is not None and data.size > max_seconds * sr:
+        raise too_long
     return data
 
 
@@ -118,6 +153,32 @@ def speech_bounds(silences: list[tuple[float, float]], total: float) -> tuple[fl
     return (start, end) if end > start else (0.0, total)
 
 
+def voiced_seconds(samples: np.ndarray, sr: int = SR) -> float:
+    """Seconds above the silence threshold; 0.0 when nothing rises above -50 dBFS.
+
+    This tells silence and a quiet noise floor from a recording. It cannot tell
+    loud noise from a voice.
+    """
+    env, hop = rms_envelope(samples, sr)
+    if env.size == 0 or float(env.max()) < MIN_LEVEL:
+        return 0.0
+    return float(np.count_nonzero(env >= silence_threshold(env)) * hop)
+
+
+def clipped_samples(samples: np.ndarray, level: float = 0.9999, run_length: int = 3) -> int:
+    """Samples inside flat runs at the full-scale rail, the mark of a clipped recording.
+
+    A clean signal only touches the rail for a sample at a time, even when it is
+    normalised to full scale; a clipped one sits on it.
+    """
+    hot = np.abs(np.asarray(samples)) >= level
+    if not hot.any():
+        return 0
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], hot.view(np.int8), [0]))))
+    lengths = edges[1::2] - edges[::2]
+    return int(lengths[lengths >= run_length].sum())
+
+
 def trim_silence(samples: np.ndarray, sr: int = SR, keep: float = 0.03) -> np.ndarray:
     """Drop leading and trailing silence from a clip, keeping a few milliseconds."""
     silences = detect_silences(samples, sr, min_silence=0.05)
@@ -169,27 +230,76 @@ def _time_at_voiced(voiced, amount: float) -> float:
     return voiced[-1][1] if voiced else 0.0
 
 
-def align_lines(weights: list[float], silences: list[tuple[float, float]],
-                total: float) -> list[dict]:
-    """Place N lines on one continuous voiceover using the measured pauses.
+PAUSE_COUNT_MIN_S = 0.3
+PAUSE_COUNT_RATIO = 1.5
 
-    Each line should take a share of the *voiced* time proportional to its
-    weight. Line boundaries snap to real pauses with dynamic programming, which
-    prefers pauses near the expected position and longer pauses; where no pause
-    fits, the boundary is interpolated inside the speech.
+
+def _pause_count_cuts(weights: list[float], voiced, voiced_total: float):
+    """Line boundaries when exactly N-1 pauses stand out, else None.
+
+    A take recorded with a clear pause after every line shows it in the pause
+    lengths alone: the N-1 longest are well above the rest. Those are the line
+    breaks whatever each speaker's pace, as long as no line ends up absurdly
+    long or short for its text.
     """
     n = len(weights)
-    if n == 0:
-        return []
-    start, end = speech_bounds(silences, total)
-    voiced, voiced_total = _voiced_map(silences, start, end)
-    if n == 1 or voiced_total <= 0:
-        return [{"start": round(start, 3), "end": round(end, 3), "aligned": "exact"}] + [
-            {"start": round(end, 3), "end": round(end, 3), "aligned": "interpolated"}
-            for _ in range(n - 1)]
+    gaps = []
+    spoken = 0.0
+    for (a, b), (next_a, _) in zip(voiced, voiced[1:]):
+        spoken += b - a
+        gaps.append((next_a - b, b, next_a, spoken))
+    if len(gaps) < n - 1:
+        return None
+    ranked = sorted(gaps, reverse=True)
+    weakest = ranked[n - 2][0]
+    runner_up = ranked[n - 1][0] if len(ranked) >= n else 0.0
+    if weakest < PAUSE_COUNT_MIN_S or weakest < PAUSE_COUNT_RATIO * runner_up:
+        return None
+    chosen = sorted(ranked[:n - 1], key=lambda gap: gap[1])
     total_w = float(sum(weights)) or 1.0
-    expected = np.cumsum(weights)[:-1] / total_w
-    sigma = float(np.clip(0.6 / n, 0.02, 0.08))
+    marks = [0.0] + [gap[3] for gap in chosen] + [voiced_total]
+    for weight, lo, hi in zip(weights, marks, marks[1:]):
+        expected = voiced_total * weight / total_w
+        if not 0.4 * expected - 0.3 <= hi - lo <= 2.5 * expected + 0.75:
+            return None
+    return [(gap[1], gap[2]) for gap in chosen]
+
+
+def _rows(cuts: list[tuple[float, float, str]], start: float, end: float,
+          method: str) -> list[dict]:
+    """Line rows from boundaries given as (line end, next line start, how it was found)."""
+    out, cursor = [], start
+    for line_end, next_start, how in cuts + [(end, end, "pause")]:
+        out.append({"start": round(float(cursor), 3),
+                    "end": round(float(max(cursor, line_end)), 3),
+                    "aligned": how, "method": method})
+        cursor = next_start
+    return out
+
+
+# Weighted alignment: a line may run this far from its expected length (as a share of
+# that length, plus a fixed slack) before the cost reaches 1; a real pause earns a small
+# reward per second; an invented boundary costs a flat amount. The values were chosen
+# on synthetic takes with known line breaks and are not sensitive.
+ALIGN_TOLERANCE = 0.35
+ALIGN_SLACK_S = 0.15
+ALIGN_PAUSE_REWARD = 0.6
+ALIGN_INVENTED_COST = 3.0
+
+
+def _weighted_cuts(weights: list[float], voiced, voiced_total: float
+                   ) -> list[tuple[float, float, str]]:
+    """Boundaries by dynamic programming over pauses, each line sized by its weight.
+
+    The cost is per line: how far each line's voiced length is from the length
+    its text predicts. A pause inside a line is a poor boundary because it makes
+    one line too short and its neighbour too long, however the speakers' pace
+    drifts over the take. Where no pause fits, the boundary is invented at the
+    expected position and marked `interpolated`.
+    """
+    n = len(weights)
+    share = np.asarray(weights, np.float64) / (float(sum(weights)) or 1.0)
+    expected = np.cumsum(share)[:-1]
 
     # Candidates: real pauses, plus one virtual candidate per boundary.
     cands = []
@@ -202,44 +312,76 @@ def align_lines(weights: list[float], silences: list[tuple[float, float]],
         t = _time_at_voiced(voiced, frac * voiced_total)
         cands.append({"frac": float(frac), "start": t, "end": t, "len": 0.0, "virtual": i})
     cands.sort(key=lambda c: (c["start"], c["virtual"] is not None))
-
-    def local_cost(i: int, cand: dict) -> float | None:
-        if cand["virtual"] is None:
-            return ((cand["frac"] - expected[i]) / sigma) ** 2 - 1.2 * min(cand["len"], 1.0)
-        return 3.0 if cand["virtual"] == i else None
-
-    inf = float("inf")
     m = len(cands)
-    cost = np.full((n - 1, m), inf)
-    back = np.full((n - 1, m), -1, dtype=int)
-    for i in range(n - 1):
-        best, best_j = inf, -1
-        for j, cand in enumerate(cands):
-            if i > 0 and j > 0 and cost[i - 1, j - 1] < best:
-                best, best_j = cost[i - 1, j - 1], j - 1
-            base = 0.0 if i == 0 else best
-            local = local_cost(i, cand)
-            if local is None or base == inf:
-                continue
-            cost[i, j] = base + local
-            back[i, j] = best_j
-    j = int(np.argmin(cost[n - 2]))
+    pos = np.array([c["frac"] for c in cands])
+    slack = ALIGN_SLACK_S / voiced_total
+
+    def line_cost(i: int, length):
+        return ((length - share[i]) / (ALIGN_TOLERANCE * share[i] + slack)) ** 2
+
+    def boundary_cost(i: int) -> np.ndarray:
+        return np.array([-ALIGN_PAUSE_REWARD * min(c["len"], 1.0) if c["virtual"] is None
+                         else ALIGN_INVENTED_COST if c["virtual"] == i else np.inf
+                         for c in cands])
+
+    span = pos[None, :] - pos[:, None]          # voiced share between candidates j' and j
+    later = np.triu(np.ones((m, m), bool), 1)   # a line must end after the previous one
+    cost = line_cost(0, pos) + boundary_cost(0)
+    back = np.zeros((n - 1, m), dtype=int)
+    for i in range(1, n - 1):
+        step = cost[:, None] + line_cost(i, span)
+        step[~later] = np.inf
+        back[i] = step.argmin(axis=0)
+        cost = step.min(axis=0) + boundary_cost(i)
+    j = int(np.argmin(cost + line_cost(n - 1, 1.0 - pos)))
     chosen = [0] * (n - 1)
     for i in range(n - 2, -1, -1):
         chosen[i] = j
-        j = int(back[i, j])
-    out, cursor = [], start
-    for i in range(n):
-        if i < n - 1:
-            c = cands[chosen[i]]
-            line_end, next_start = c["start"], c["end"]
-            how = "interpolated" if c["virtual"] is not None else "pause"
-        else:
-            line_end, next_start, how = end, end, "pause"
-        out.append({"start": round(cursor, 3), "end": round(max(cursor, line_end), 3),
-                    "aligned": how})
-        cursor = next_start
-    return out
+        j = int(back[i][j])
+    return [(cands[k]["start"], cands[k]["end"],
+             "interpolated" if cands[k]["virtual"] is not None else "pause") for k in chosen]
+
+
+def align_lines(weights: list[float], silences: list[tuple[float, float]],
+                total: float) -> list[dict]:
+    """Place N lines on one continuous voiceover using the measured pauses.
+
+    Two readings of the pauses are made. The weighted one gives each line a
+    share of the *voiced* time proportional to its weight and picks the real
+    pauses that keep every line near its expected length, interpolating inside
+    the speech where no pause fits. The pause-count one applies when exactly
+    N-1 pauses stand out, and takes those as the line breaks whatever each
+    speaker's pace.
+
+    When both agree the result is certain. When they disagree, the weighted
+    reading wins if it found a real pause for every boundary; if it had to
+    invent a boundary while N-1 clear pauses exist, the pauses win. Either way
+    the lines the two readings place differently are marked `check`, so a
+    disagreement is never silent.
+    """
+    n = len(weights)
+    if n == 0:
+        return []
+    start, end = speech_bounds(silences, total)
+    voiced, voiced_total = _voiced_map(silences, start, end)
+    if voiced_total <= 0:
+        raise StudioError("the recording has no speech to align the script to")
+    if n == 1:
+        return _rows([], start, end, "pause_count")
+    weighted = _rows(_weighted_cuts(weights, voiced, voiced_total), start, end, "weighted")
+    counted = _pause_count_cuts(weights, voiced, voiced_total)
+    if counted is None:
+        return weighted
+    by_count = _rows([(a, b, "pause") for a, b in counted], start, end, "pause_count")
+    differ = [i for i, (a, b) in enumerate(zip(weighted, by_count))
+              if abs(a["start"] - b["start"]) > 0.02 or abs(a["end"] - b["end"]) > 0.02]
+    if not differ:
+        return by_count
+    invented = any(row["aligned"] == "interpolated" for row in weighted)
+    rows = by_count if invented else weighted
+    for i in differ:
+        rows[i]["check"] = True
+    return rows
 
 
 # --- voice effects -------------------------------------------------------------
@@ -278,25 +420,43 @@ def radio_voice(samples: np.ndarray, sr: int = SR) -> np.ndarray:
 
 
 VOICE_FX_FUNCS = {"behind_glass": behind_glass, "radio": radio_voice}
+FX_TAIL = 0.12   # echoes ring this long after the line they belong to
+FX_EDGE = 0.012
+FX_PAD = 0.06
+
+
+def _with_fx_tail(clip: np.ndarray, fn, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    """Run an effect on one isolated line. Returns (line, tail that rings past its end)."""
+    clip = np.asarray(clip, np.float32)
+    tail = int(FX_TAIL * sr)
+    wet = fn(np.concatenate([clip, np.zeros(tail, np.float32)]), sr)
+    ring = wet[len(clip):] * np.linspace(1.0, 0.0, tail, dtype=np.float32)
+    return wet[:len(clip)], ring
 
 
 def apply_voice_fx_span(track: np.ndarray, start: float, end: float, fx: str,
-                        sr: int = SR, pad: float = 0.06) -> None:
-    """Apply an effect to [start, end] of a continuous track in place, crossfaded."""
+                        sr: int = SR, lead: float = 0.0, trail: float = 0.0) -> None:
+    """Apply an effect to one line of a continuous track, in place.
+
+    Only [start - lead, end + trail] is filtered. `lead` and `trail` may reach
+    into the silence around the line, never into a neighbour's speech. The
+    echo tail is added on top of whatever follows, which itself stays dry.
+    """
     fn = VOICE_FX_FUNCS.get(fx)
-    if fn is None:
+    a = max(0, int(round((start - lead) * sr)))
+    b = min(len(track), int(round((end + trail) * sr)))
+    if fn is None or b - a < 64:
         return
-    a = max(0, int((start - pad) * sr))
-    b = min(len(track), int((end + pad + 0.12) * sr))
-    if b - a < 64:
-        return
-    wet = fn(track[a:b].copy(), sr)
-    ramp = min(int(pad * sr), (b - a) // 2)
-    mix = np.ones(b - a, np.float32)
-    if ramp > 0:
-        mix[:ramp] = np.linspace(0, 1, ramp)
-        mix[-ramp:] = np.linspace(1, 0, ramp)
-    track[a:b] = track[a:b] * (1 - mix) + wet * mix
+    line = track[a:b].copy()
+    edge = min(int(FX_EDGE * sr), (b - a) // 2)
+    if edge > 0:
+        # Cutting a line out of running speech needs short fades, or the cut clicks.
+        line[:edge] *= np.linspace(0.0, 1.0, edge, dtype=np.float32)
+        line[-edge:] *= np.linspace(1.0, 0.0, edge, dtype=np.float32)
+    wet, ring = _with_fx_tail(line, fn, sr)
+    track[a:b] = wet
+    stop = min(len(track), b + len(ring))
+    track[b:stop] += ring[:stop - b]
 
 
 # --- offline fallback narration ---------------------------------------------------
@@ -443,82 +603,133 @@ def system_tts(text: str, language: str, voice: str, sr: int = SR) -> np.ndarray
 
 def fallback_clips(story: dict, tts: str = "auto", sr: int = SR
                    ) -> tuple[list[np.ndarray], str]:
-    """Per-line narration clips with no external service. Returns (clips, engine)."""
+    """Per-line narration clips with no external service. Returns (clips, engine).
+
+    One engine voices the whole story. `auto` uses a local TTS binary only if it
+    succeeds on every line; `system` fails instead of mixing in the formant synth.
+    """
     lines = script_mod.story_lines(story)
     characters = story.get("characters") or {}
     language = story.get("language", "hinglish")
-    clips: list[np.ndarray] = []
-    engine = "formant"
-    use_system = tts in ("auto", "system")
-    for line in lines:
-        voice = (characters.get(line["speaker"]) or {}).get("voice", "narrator")
-        clip = None
-        if use_system:
-            clip = system_tts(line["text"], language, voice, sr)
-            if clip is None:
-                use_system = False
-            else:
-                engine = "system"
-        if clip is None:
-            if tts == "system" and engine != "system":
-                raise StudioError("no local TTS binary found (espeak-ng, say or flite)")
-            clip = trim_silence(synth_line(line["text"], voice, sr, seed=line["index"]),
-                                sr)
-        clips.append(clip)
-    return clips, engine
+
+    def voice_of(line: dict) -> str:
+        return (characters.get(line["speaker"]) or {}).get("voice", "narrator")
+
+    if tts in ("auto", "system"):
+        clips: list[np.ndarray] | None = []
+        for line in lines:
+            clip = system_tts(line["text"], language, voice_of(line), sr)
+            if clip is None or voiced_seconds(clip, sr) < MIN_VOICED_S:
+                if tts == "system":
+                    raise StudioError(
+                        f'local TTS (espeak-ng, say or flite) is missing or failed on line '
+                        f'{line["index"]:02d}; use --tts formant or install one')
+                clips = None
+                break
+            clips.append(clip)
+        if clips is not None:
+            return clips, "system"
+    return [trim_silence(synth_line(line["text"], voice_of(line), sr, seed=line["index"]), sr)
+            for line in lines], "formant"
 
 
 # --- timeline assembly --------------------------------------------------------------
 
-def find_clips(folder, count: int) -> list[Path]:
-    """Numbered per-line clips in order: 01.wav, 2.mp3, 003_dadi.wav ..."""
+def find_clips(folder, count: int, warnings: list[str] | None = None) -> list[Path]:
+    """Numbered per-line clips in order: 01.wav, 2.mp3, 003_dadi.wav ...
+
+    Two files with the same number are an error, because picking one silently
+    can drop a corrected take. Clips numbered past the script are reported in
+    `warnings` and left out.
+    """
     folder = Path(folder)
-    found: dict[int, Path] = {}
+    found: dict[int, list[Path]] = {}
     for path in sorted(folder.iterdir()):
-        if path.suffix.lower() not in AUDIO_EXTS:
+        if not path.is_file() or path.suffix.lower() not in AUDIO_EXTS:
             continue
         match = re.match(r"^(\d+)", path.stem)
         if match:
-            found.setdefault(int(match.group(1)), path)
+            found.setdefault(int(match.group(1)), []).append(path)
+    clashes = [f'{number:02d}: {", ".join(p.name for p in paths)}'
+               for number, paths in sorted(found.items()) if len(paths) > 1]
+    if clashes:
+        raise StudioError(f"{folder} has more than one clip for the same line "
+                          f"({'; '.join(clashes)}); keep one file per number")
     missing = [i for i in range(1, count + 1) if i not in found]
     if missing:
         raise StudioError(
             f"{folder} is missing clips for line(s) {', '.join(f'{i:02d}' for i in missing)}; "
             f"the script has {count} lines, named 01 to {count:02d}")
-    return [found[i] for i in range(1, count + 1)]
+    extra = [paths[0].name for number, paths in sorted(found.items())
+             if not 1 <= number <= count]
+    if extra and warnings is not None:
+        warnings.append(f"ignored extra clip(s) {', '.join(extra)}: the script has {count} "
+                        f"lines")
+    return [found[i][0] for i in range(1, count + 1)]
 
 
-def _gap_after(line: dict, next_line: dict | None) -> float:
+def _knock_count(cue: dict, scene: dict) -> int:
+    if "count" in cue:
+        return int(cue["count"])
+    return int((scene.get("visual") or {}).get("knock", 3) or 3)
+
+
+def _after_line_room(scene: dict) -> float:
+    """Seconds an `after_line` knock needs after the scene's last word (0 if none)."""
+    room = 0.0
+    for cue in scene.get("sfx", []) or []:
+        c = script_mod.normalize_cue(cue)
+        if c["name"] == "knock" and c["at"] == "after_line":
+            room = max(room, AFTER_LINE_DELAY + sfx_mod.knock_span(_knock_count(c, scene)))
+    return room
+
+
+def _gap_after(line: dict, next_line: dict | None, scene: dict | None = None) -> float:
     if line.get("pause_after") is not None:
-        return float(line["pause_after"])
-    gap = DEFAULT_GAP
-    if next_line is not None and next_line["scene"] != line["scene"]:
-        gap += SCENE_GAP
+        gap = float(line["pause_after"])
+    else:
+        gap = DEFAULT_GAP
+        if next_line is not None and next_line["scene"] != line["scene"]:
+            gap += SCENE_GAP
+    if scene is not None and (next_line is None or next_line["scene"] != line["scene"]):
+        # Knocks that answer a line must finish before anyone speaks again.
+        room = _after_line_room(scene)
+        if room:
+            gap = max(gap, room + 0.1)
     return gap
 
 
 def assemble_clips(story: dict, clips: list[np.ndarray], sr: int = SR
                    ) -> tuple[np.ndarray, list[dict]]:
-    """Lay per-line clips on one track with script pauses. Timestamps are exact."""
+    """Lay per-line clips on one track with script pauses. Timestamps are exact.
+
+    A line ends where its speech ends; a voice effect's echo tail rings into
+    the pause after it and is not counted as part of the line.
+    """
     lines = script_mod.story_lines(story)
     if len(clips) != len(lines):
         raise StudioError(f"got {len(clips)} clips for {len(lines)} script lines")
-    pieces = [np.zeros(int(LEAD_IN * sr), np.float32)]
+    scenes = {scene["id"]: scene for scene in story["scenes"]}
+    placed: list[tuple[float, np.ndarray]] = []
     timed, cursor = [], LEAD_IN
     for i, (line, clip) in enumerate(zip(lines, clips)):
         clip = np.asarray(clip, np.float32)
+        speech_len = len(clip) / sr
         fx = VOICE_FX_FUNCS.get(line.get("voice_fx") or "")
         if fx is not None:
-            clip = fx(np.concatenate([clip, np.zeros(int(0.12 * sr), np.float32)]), sr)
-        start = cursor
-        speech_len = len(clip) / sr
-        pieces.append(clip)
-        gap = _gap_after(line, lines[i + 1] if i + 1 < len(lines) else None)
-        pieces.append(np.zeros(int(gap * sr), np.float32))
-        timed.append({"start": round(start, 3), "end": round(start + speech_len, 3),
+            clip = np.concatenate(_with_fx_tail(clip, fx, sr))
+        placed.append((cursor, clip))
+        gap = _gap_after(line, lines[i + 1] if i + 1 < len(lines) else None,
+                         scenes[line["scene"]])
+        timed.append({"start": round(cursor, 3), "end": round(cursor + speech_len, 3),
                       "aligned": "exact"})
-        cursor = start + speech_len + gap
-    return np.concatenate(pieces), timed
+        cursor += speech_len + gap
+    total = max([cursor] + [start + len(clip) / sr for start, clip in placed])
+    track = np.zeros(int(round(total * sr)), np.float32)
+    for start, clip in placed:
+        at = int(round(start * sr))
+        track[at:at + len(clip)] += clip[:len(track) - at]
+    return track, timed
 
 
 def build_timeline(story: dict, voice: np.ndarray, timed: list[dict], source: dict,
@@ -529,7 +740,9 @@ def build_timeline(story: dict, voice: np.ndarray, timed: list[dict], source: di
     voice_len = len(voice) / sr
     last_speech = timed[-1]["end"] if timed else 0.0
     silent_tail = sum(float(s.get("hold_s", 0) or 0) for s in scenes if not s.get("lines"))
-    total = max(voice_len, last_speech + TAIL) + silent_tail
+    spoken_scenes = [s for s in scenes if s.get("lines")]
+    last_room = _after_line_room(spoken_scenes[-1]) if spoken_scenes else 0.0
+    total = max(voice_len, last_speech + TAIL, last_speech + last_room + 0.1) + silent_tail
     by_scene: dict[str, list[dict]] = {}
     out_lines = []
     for line, t in zip(lines, timed):
@@ -537,8 +750,11 @@ def build_timeline(story: dict, voice: np.ndarray, timed: list[dict], source: di
                "text": line["text"], "caption": line.get("caption", ""),
                "highlight": line.get("highlight", []), "voice_fx": line.get("voice_fx"),
                "start": t["start"], "end": t["end"], "aligned": t["aligned"]}
+        if t.get("check"):
+            row["check"] = True
         out_lines.append(row)
         by_scene.setdefault(line["scene"], []).append(row)
+    warnings: list[str] = []
     spans = []
     for i, scene in enumerate(scenes):
         rows = by_scene.get(scene["id"])
@@ -548,31 +764,37 @@ def build_timeline(story: dict, voice: np.ndarray, timed: list[dict], source: di
             prev_end = spans[-1]["last_speech"]
             gap = max(0.0, rows[0]["start"] - prev_end)
             start = max(prev_end + min(0.08, gap), rows[0]["start"] - min(0.22, gap * 0.6))
+            # Hold the cut until the previous scene's knocks are done, when there is room.
+            room = spans[-1]["room"]
+            if room:
+                start = max(start, min(prev_end + room, rows[0]["start"] - 0.05))
+                if gap < room - 0.05:
+                    warnings.append(
+                        f'the knocks after line {by_scene[spans[-1]["id"]][-1]["index"]:02d} '
+                        f'need {room:.1f}s but the audio has {gap:.1f}s before line '
+                        f'{rows[0]["index"]:02d}, so they run over it. Leave a longer pause '
+                        f'there or use one clip per line.')
         else:
             start = max(spans[-1]["last_speech"] + 0.25, total - silent_tail)
         spans.append({"id": scene["id"], "start": round(start, 3), "end": None,
                       "last_speech": rows[-1]["end"] if rows else start,
+                      "room": _after_line_room(scene) if rows else 0.0,
                       "beat": scene.get("beat")})
     for i, span in enumerate(spans):
         span["end"] = round(spans[i + 1]["start"] if i + 1 < len(spans) else total, 3)
-    for span in spans:
-        span["end"] = max(span["end"], round(span["start"] + 0.2, 3))
-    total = max(total, spans[-1]["end"])
     cues = []
     for scene, span in zip(scenes, spans):
         for cue in scene.get("sfx", []) or []:
             c = script_mod.normalize_cue(cue)
             if c["at"] == "after_line":
-                at = span["last_speech"] + 0.12
+                at = span["last_speech"] + AFTER_LINE_DELAY
             else:
                 at = span["start"] + float(c["at"])
             row = {"name": c["name"], "scene": scene["id"], "time": round(at, 3),
                    "scene_start": span["start"], "scene_end": span["end"],
                    "gain_db": c["gain_db"]}
-            if "count" in c:
-                row["count"] = c["count"]
-            elif c["name"] == "knock":
-                row["count"] = int((scene.get("visual") or {}).get("knock", 3) or 3)
+            if c["name"] == "knock":
+                row["count"] = _knock_count(c, scene)
             cues.append(row)
     n_total = int(round(total * sr))
     track = np.zeros(n_total, np.float32)
@@ -580,17 +802,51 @@ def build_timeline(story: dict, voice: np.ndarray, timed: list[dict], source: di
     silences = detect_silences(track, sr)
     timeline = {
         "schema": TIMELINE_SCHEMA, "story_id": story.get("id"),
-        "language": story.get("language"), "source": source, "sample_rate": sr,
+        "language": story.get("language"), "inputs": script_mod.audio_fingerprint(story),
+        "source": source, "sample_rate": sr,
         "duration": round(total, 3), "voice_duration": round(voice_len, 3),
         "speech": {"start": out_lines[0]["start"] if out_lines else 0.0,
                    "end": out_lines[-1]["end"] if out_lines else 0.0},
         "silences": [list(s) for s in silences],
         "pauses": pause_report(out_lines),
         "lines": out_lines,
-        "scenes": [{k: v for k, v in span.items() if k != "last_speech"} for span in spans],
+        "scenes": [{k: v for k, v in span.items() if k not in ("last_speech", "room")}
+                   for span in spans],
         "sfx_cues": cues,
+        "warnings": warnings,
     }
     return timeline, track
+
+
+def check_timeline(timeline: dict) -> None:
+    """Refuse a timeline whose lines or scenes could not be placed on the audio."""
+    problems = []
+    lines, scenes = timeline.get("lines", []), timeline.get("scenes", [])
+    for prev, line in zip([None] + lines, lines):
+        if line["end"] - line["start"] < MIN_LINE_S:
+            problems.append(f'line {line["index"]:02d} has no audio of its own')
+        elif prev is not None and line["start"] < prev["end"] - 1e-6:
+            problems.append(f'line {line["index"]:02d} starts before line '
+                            f'{prev["index"]:02d} ends')
+    spans = {scene["id"]: scene for scene in scenes}
+    for line in lines:
+        span = spans.get(line["scene"])
+        if span is None or line["start"] < span["start"] - 1e-6 or line["end"] > span[
+                "end"] + 1e-6:
+            problems.append(f'line {line["index"]:02d} falls outside scene {line["scene"]}')
+    for prev, scene in zip([None] + scenes, scenes):
+        if scene["end"] - scene["start"] < 0.1:
+            problems.append(f'scene {scene["id"]} has no screen time')
+        if prev is not None and abs(scene["start"] - prev["end"]) > 1e-6:
+            problems.append(f'scene {scene["id"]} does not start where {prev["id"]} ends')
+    if scenes and (scenes[0]["start"] != 0.0
+                   or abs(scenes[-1]["end"] - timeline["duration"]) > 1e-6):
+        problems.append("the scenes do not cover the whole soundtrack")
+    if problems:
+        raise StudioError(
+            "the audio does not fit the script: " + "; ".join(dict.fromkeys(problems))
+            + ". The recording is too short or has no clear speech for those lines. Record "
+              "again with a pause between lines, or use one clip per line.")
 
 
 def pause_report(timed_lines: list[dict]) -> list[dict]:
@@ -602,12 +858,20 @@ def pause_report(timed_lines: list[dict]) -> list[dict]:
     return out
 
 
+def _usable_voice(samples: np.ndarray, what: str, sr: int) -> None:
+    if voiced_seconds(samples, sr) < MIN_VOICED_S:
+        raise StudioError(f"{what} is silent: no voice was found in it. Check the export "
+                          f"and try again.")
+
+
 def analyze(story: dict, project_dir, audio=None, tts: str = "auto", sr: int = SR) -> dict:
     """Run stage 3 end to end and write `audio/voice.wav` plus `timeline.json`."""
     project_dir = Path(project_dir)
     lines = script_mod.story_lines(story)
     if not lines:
         raise StudioError("the script has no spoken lines")
+    notes: list[str] = []
+    source_clipped = 0
     if audio is None:
         clips, engine = fallback_clips(story, tts, sr)
         voice, timed = assemble_clips(story, clips, sr)
@@ -616,24 +880,61 @@ def analyze(story: dict, project_dir, audio=None, tts: str = "auto", sr: int = S
     else:
         path = Path(audio)
         if path.is_dir():
-            files = find_clips(path, len(lines))
-            clips = [trim_silence(load_audio(f, sr), sr) for f in files]
+            files = find_clips(path, len(lines), notes)
+            clips = []
+            for line, file in zip(lines, files):
+                raw = load_audio(file, sr, max_seconds=MAX_CLIP_S)
+                _usable_voice(raw, f'{file.name} (line {line["index"]:02d})', sr)
+                source_clipped += clipped_samples(raw)
+                clips.append(trim_silence(raw, sr))
             voice, timed = assemble_clips(story, clips, sr)
             source = {"mode": "clips", "path": str(path), "files": [f.name for f in files]}
         elif path.is_file():
-            voice = load_audio(path, sr)
+            voice = load_audio(path, sr, max_seconds=MAX_TAKE_S)
+            _usable_voice(voice, path.name, sr)
+            source_clipped = clipped_samples(voice)
             silences = detect_silences(voice, sr)
             timed = align_lines([line_weight(line["text"]) for line in lines], silences,
                                 len(voice) / sr)
-            for line, t in zip(lines, timed):
-                if line.get("voice_fx"):
-                    apply_voice_fx_span(voice, t["start"], t["end"], line["voice_fx"], sr)
+            for i, (line, t) in enumerate(zip(lines, timed)):
+                if not line.get("voice_fx"):
+                    continue
+                before = t["start"] - (timed[i - 1]["end"] if i else 0.0)
+                after = (timed[i + 1]["start"] if i + 1 < len(timed)
+                         else len(voice) / sr) - t["end"]
+                apply_voice_fx_span(voice, t["start"], t["end"], line["voice_fx"], sr,
+                                    lead=min(FX_PAD, max(0.0, before) / 2),
+                                    trail=min(FX_PAD, max(0.0, after) / 2))
+            unsure = [line["index"] for line, t in zip(lines, timed) if t.get("check")]
             source = {"mode": "single", "path": str(path),
+                      "alignment": ("pause_count" if all(t["method"] == "pause_count"
+                                                         for t in timed) else "weighted"),
                       "interpolated_lines": [line["index"] for line, t in zip(lines, timed)
-                                             if t["aligned"] == "interpolated"]}
+                                             if t["aligned"] == "interpolated"],
+                      "check_lines": unsure}
+            if unsure:
+                notes.append(
+                    "the pauses in this recording can be read two ways (by the longest "
+                    "pauses, or by how long each line should take). Check the captions on "
+                    f"line(s) {', '.join(f'{i:02d}' for i in unsure)}, or send one clip per "
+                    "line for exact timing.")
         else:
             raise StudioError(f"audio path not found: {path}")
     timeline, track = build_timeline(story, voice, timed, source, sr)
+    check_timeline(timeline)
+    # Effects can push peaks past full scale. Scaling the whole track keeps the
+    # waveform intact for 16-bit export; the mixer sets the final loudness anyway.
+    peak = float(np.max(np.abs(track))) if track.size else 0.0
+    scale = VOICE_PEAK / peak if peak > VOICE_PEAK else 1.0
+    if scale != 1.0:
+        track = track * np.float32(scale)
+    if source_clipped:
+        notes.append(f"the recording itself is clipped ({source_clipped} samples at full "
+                     f"scale); export it again at a lower level for a clean voice")
+    timeline["voice"] = {"peak": round(peak, 4),
+                         "scaled_db": round(float(20 * np.log10(scale)), 2),
+                         "source_clipped_samples": source_clipped}
+    timeline["warnings"] = notes + timeline["warnings"]
     save_wav(project_dir / "audio" / "voice.wav", track, sr)
     write_json(project_dir / "timeline.json", timeline)
     return timeline

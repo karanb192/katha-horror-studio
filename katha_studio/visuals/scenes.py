@@ -6,6 +6,10 @@ and camera focus the compositor needs. Layers:
 * `bg`  opaque backdrop (replaceable with `--assets-dir` paintings)
 * `fg`  characters and foreground props, moves slightly more than `bg`
 * `fx`  optional animated layer (sliding cloth, fog that fades in, title text)
+
+What a painted background replaces depends on the preset (`Preset.painted`):
+`all` of the generated backdrop, only the `room` behind a subject that is
+drawn into the backdrop (a reflection, a sleeper), or `none` of it.
 """
 
 from __future__ import annotations
@@ -26,6 +30,9 @@ from .svg import (CANVAS_X0, CANVAS_Y0, DESIGN_H, DESIGN_W, full_rect, group, li
 class Layer:
     name: str
     svg: str = ""
+    # The part of `svg` that holds the scene's subject. It is drawn again on top
+    # of a painted background, so a creator's painting swaps the room, not the story.
+    keep: str = ""
     emit: str = ""
     parallax: float = 1.0
     move: tuple[float, float] = (0.0, 0.0)
@@ -51,14 +58,22 @@ class Preset:
     summary: str
     style: str
     params: str
+    painted: str = "all"
 
 
+PAINTED_MODES = {
+    "all": "a painted file replaces the whole generated set, props included; characters "
+           "on their own layer, lighting and captions stay",
+    "room": "a painted file replaces the room; the generated subject is drawn on top of it",
+    "none": "the picture is the subject, so a painted file is ignored",
+}
 PRESETS: dict[str, Preset] = {}
 
 
-def preset(name: str, summary: str, style: str = "indian_village", params: str = ""):
+def preset(name: str, summary: str, style: str = "indian_village", params: str = "",
+           painted: str = "all"):
     def wrap(fn):
-        PRESETS[name] = Preset(name, fn, summary, style, params)
+        PRESETS[name] = Preset(name, fn, summary, style, params, painted)
         return fn
     return wrap
 
@@ -188,7 +203,7 @@ def closeup(p: dict, ctx: dict) -> SceneArt:
 
 
 @preset("hands_lift_cloth", "Two small hands lift the red cloth off the mirror",
-        params="who (face in the glass), expression, hands:look")
+        params="who (face in the glass), expression, hands:look", painted="room")
 def hands_lift_cloth(p: dict, ctx: dict) -> SceneArt:
     seed = ctx.get("seed", "s")
     cx, top, w, h = 540.0, 210.0, 800.0, 1300.0
@@ -199,13 +214,14 @@ def hands_lift_cloth(p: dict, ctx: dict) -> SceneArt:
                f'<rect x="0" y="0" width="1080" height="1700" fill="#061a22" opacity="0.3"/>')
     mirror_svg, meta = props.mirror(cx, top, w, h, content=content, seed=seed)
     static_cloth = props.cloth_drape(cx, top - 8, w + 90, 930, seed=seed)
-    bg = props.room_wall(seed, floor_y=2300, dado=False) + mirror_svg + static_cloth
+    subject = mirror_svg + static_cloth
+    bg = props.room_wall(seed, floor_y=2300, dado=False) + subject
     moving = props.cloth_drape(cx, top, w + 90, 960, seed=seed + "m", top_y=470)
     for hx, flip, rot in ((300, False, -7), (780, True, 7)):
         moving += props.grip_hand(hx, 962, 1.7, rot, flip, skin=hands["skin"],
                                   shade=hands["shade"], sleeve=hands["cloth"])
     return SceneArt(
-        [Layer("bg", bg), Layer("fx", moving, move=(0.0, 400.0))],
+        [Layer("bg", bg, keep=subject), Layer("fx", moving, move=(0.0, 400.0))],
         lights=[_diya_light(40, 1560, power=1.0, r=620),
                 {"kind": "mirror", "rect": meta["glass"], "power": 0.9}],
         focus=(cx, 1080), roi=(120, 420, 960, 1460))
@@ -240,16 +256,16 @@ def _reflection_content(p: dict, ctx: dict) -> tuple[str, list[dict]]:
 
 @preset("mirror_reflection", "The uncovered mirror and what it shows",
         params="reflection:{kind: character|empty_door, who, expression, hands_on_glass, "
-               "glow_eyes, floating_diya}, cloth: aside|none, viewer:look")
+               "glow_eyes, floating_diya}, cloth: aside|none, viewer:look", painted="room")
 def mirror_reflection(p: dict, ctx: dict) -> SceneArt:
     seed = ctx.get("seed", "s")
     cx, top, w, h = 540.0, 250.0, 800.0, 1230.0
     content, flames = _reflection_content(p, ctx)
     mirror_svg, meta = props.mirror(cx, top, w, h, content=content, seed=seed)
-    bg = props.room_wall(seed, floor_y=1640) + mirror_svg
+    subject = mirror_svg
     if p.get("cloth", "aside") == "aside":
-        bg += props.cloth_aside(cx, top, w, h)
-    layers = [Layer("bg", bg)]
+        subject += props.cloth_aside(cx, top, w, h)
+    layers = [Layer("bg", props.room_wall(seed, floor_y=1640) + subject, keep=subject)]
     viewer = _viewer(p.get("viewer"), x=820, y=1760, scale=2.1)
     if viewer:
         layers.append(Layer("fg", viewer, parallax=1.5, casts_shadow=True))
@@ -308,7 +324,7 @@ def _fog_painter(text: str, seed: str) -> Callable[[Image.Image, float], Image.I
 
 
 @preset("fog_glass", "Breath fogs the glass from inside and a finger writes a word",
-        params="text, who")
+        params="text, who", painted="none")
 def fog_glass(p: dict, ctx: dict) -> SceneArt:
     seed = ctx.get("seed", "s")
     cx, top, w, h = 540.0, -150.0, 1190.0, 2140.0
@@ -331,7 +347,8 @@ def fog_glass(p: dict, ctx: dict) -> SceneArt:
 
 
 @preset("sleeping_cot", "Someone asleep on a rope cot under a window",
-        params="who, expression: asleep|asleep_smile|creepy_smile, viewer:look")
+        params="who, expression: asleep|asleep_smile|creepy_smile, viewer:look",
+        painted="room")
 def sleeping_cot(p: dict, ctx: dict) -> SceneArt:
     seed = ctx.get("seed", "s")
     who = p.get("who", "dadi")
@@ -359,9 +376,9 @@ def sleeping_cot(p: dict, ctx: dict) -> SceneArt:
     sleeper = group(hood + face, 300, cot_y - 230, 1.75, rot=-22)
     floor_diya = props.diya(900, 1610, 1.1)
     flame_xy = (900, 1594)
-    bg = (props.room_wall(seed) + win + props.charpai(540, cot_y, 980) + pillow + sleeper
-          + blanket + floor_diya)
-    layers = [Layer("bg", bg, emit=win_emit)]
+    # The window glows and lights the cot, so it stays with the subject.
+    subject = win + props.charpai(540, cot_y, 980) + pillow + sleeper + blanket + floor_diya
+    layers = [Layer("bg", props.room_wall(seed) + subject, keep=subject, emit=win_emit)]
     viewer = _viewer(p.get("viewer"), x=250, y=1760, scale=2.0)
     if viewer:
         layers.append(Layer("fg", viewer, parallax=1.5, casts_shadow=True))

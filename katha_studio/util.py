@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -17,6 +18,24 @@ class StudioError(Exception):
 def read_json(path) -> dict:
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def read_user_json(path) -> dict:
+    """Read a JSON file a person may have edited; problems become a StudioError."""
+    try:
+        return read_json(path)
+    except OSError as exc:
+        raise StudioError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    except ValueError as exc:
+        raise StudioError(f"{path} is not valid JSON ({exc})") from exc
+
+
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def write_json(path, data) -> Path:

@@ -19,7 +19,9 @@ import numpy as np
 from . import mix as mix_mod
 from . import script as script_mod
 from .audio import SR, load_audio, save_wav
-from .util import StudioError, clamp, media_summary, require_tool, run
+from .sfx import KNOCK_GAP
+from .util import (StudioError, clamp, file_sha256, media_summary, read_json, require_tool,
+                   run, write_json)
 from .visuals import captions as cap
 from .visuals import stills
 from .visuals.compose import Compositor, load_scene
@@ -27,12 +29,59 @@ from .visuals.compose import Compositor, load_scene
 SAMPLE_MIN = 14.0
 SAMPLE_MAX = 20.0
 SAMPLE_TARGET = 16.0
-KNOCK_GAP = 0.34
 MAX_KBPS_1080 = 5000
+SCALE_RANGE = (0.2, 1.5)
+FPS_RANGE = (2, 60)
+MANIFEST_NAME = "render_manifest.json"
+MANIFEST_SCHEMA = "katha.render/1"
+
+
+def check_render_options(scale: float = 1.0, fps: int = 30, workers: int | None = None
+                         ) -> None:
+    """Reject render settings before any stage allocates images for them."""
+    if not isinstance(scale, (int, float)) or not SCALE_RANGE[0] <= scale <= SCALE_RANGE[1]:
+        raise StudioError(f"scale must be between {SCALE_RANGE[0]} and {SCALE_RANGE[1]}")
+    if not isinstance(fps, int) or not FPS_RANGE[0] <= fps <= FPS_RANGE[1]:
+        raise StudioError(f"fps must be a whole number between {FPS_RANGE[0]} and "
+                          f"{FPS_RANGE[1]}")
+    if workers is not None and not 1 <= workers <= 64:
+        raise StudioError("workers must be between 1 and 64")
+
+
+def _available_memory() -> int | None:
+    """Bytes of memory a render can count on, or None when the system will not say."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") * 0.5)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def default_workers(scale: float = 1.0) -> int:
+    """Parallel render processes when the caller did not choose: CPU and memory bound.
+
+    One render process peaks at about 0.72 GB at 1080x1920 and 0.33 GB at half
+    scale (measured), so a small machine gets fewer workers instead of swapping.
+    """
+    workers = min(6, os.cpu_count() or 2)
+    memory = _available_memory()
+    if memory:
+        per_worker = (0.2 + 0.52 * scale * scale) * 2 ** 30
+        workers = min(workers, int(memory // per_worker))
+    return max(1, workers)
 
 
 def plan_sample(timeline: dict) -> tuple[float, float]:
-    """Pick a 14 to 20 second preview window that ends on a scene cut when it can."""
+    """Pick a 14 to 20 second preview window.
+
+    It ends on a scene cut when one falls inside that window, else at 16 seconds.
+    """
     total = float(timeline["duration"])
     if total <= SAMPLE_MIN:
         return 0.0, total
@@ -43,16 +92,25 @@ def plan_sample(timeline: dict) -> tuple[float, float]:
 
 
 def _scene_hits(timeline: dict) -> dict[str, tuple]:
-    """Camera-shake impulses per scene, in seconds from the scene start."""
-    hits: dict[str, list] = {}
+    """Camera-shake impulses per scene, in seconds from the scene start.
+
+    Impulses are laid on the global timeline first, so a knock that lands after
+    a cut still shakes the scene that is on screen when it sounds.
+    """
+    impulses: list[tuple[float, float]] = []
     for cue in timeline.get("sfx_cues", []):
-        rel = cue["time"] - cue["scene_start"]
         if cue["name"] == "heavy_hit":
-            hits.setdefault(cue["scene"], []).append((rel, 30.0))
+            impulses.append((cue["time"], 30.0))
         elif cue["name"] == "knock":
-            for k in range(int(cue.get("count", 3))):
-                hits.setdefault(cue["scene"], []).append((rel + k * KNOCK_GAP, 13.0))
-    return {k: tuple(v) for k, v in hits.items()}
+            impulses += [(cue["time"] + k * KNOCK_GAP, 13.0)
+                         for k in range(int(cue.get("count", 3)))]
+    hits: dict[str, tuple] = {}
+    for span in timeline.get("scenes", []):
+        inside = tuple((round(t - span["start"], 3), strength) for t, strength in impulses
+                       if span["start"] <= t < span["end"])
+        if inside:
+            hits[span["id"]] = inside
+    return hits
 
 
 def _encode_cmd(out_path: str, size: tuple[int, int], fps: int, crf: int, preset: str,
@@ -145,16 +203,22 @@ def render_video(story: dict, timeline: dict, project_dir, out_path, *, sample: 
     """Render `out_path` (H.264 + AAC MP4). Returns an ffprobe summary of the result."""
     require_tool("ffmpeg")
     project_dir, out_path = Path(project_dir), Path(out_path)
-    if not 0.2 <= scale <= 1.5:
-        raise StudioError("scale must be between 0.2 and 1.5")
-    if not 2 <= fps <= 60:
-        raise StudioError("fps must be between 2 and 60")
+    check_render_options(scale, fps, workers)
     script_mod.ensure_valid(story)
-    stills_dir = project_dir / "stills"
-    stills.render_all(story, stills_dir, scale, assets_dir)
     voice_path = project_dir / "audio" / "voice.wav"
+    timeline_path = project_dir / "timeline.json"
     if not voice_path.is_file():
         raise StudioError("audio/voice.wav is missing; run analyze-audio first")
+    # The manifest must describe the inputs this render reads, so they are
+    # fingerprinted now and checked again before the result is accepted.
+    inputs = _audio_inputs(timeline_path, voice_path)
+    if timeline_path.is_file() and read_json(timeline_path) != timeline:
+        raise StudioError("timeline.json changed while the render was starting; run "
+                          "render-video again")
+    stills_dir = project_dir / "stills"
+    scene_dirs = stills.render_all(story, stills_dir, scale, assets_dir)
+    art = {scene_id: read_json(folder / "meta.json").get("art")
+           for scene_id, folder in scene_dirs.items()}
     report = mix_mod.render_mix(project_dir, load_audio(voice_path, SR), timeline, SR)
 
     start, end = plan_sample(timeline) if sample else (0.0, float(timeline["duration"]))
@@ -163,7 +227,7 @@ def render_video(story: dict, timeline: dict, project_dir, out_path, *, sample: 
         raise StudioError("nothing to render: the timeline is empty")
     size = stills.output_size(scale)
     cpu = os.cpu_count() or 2
-    workers = max(1, min(workers or min(6, cpu), cpu))
+    workers = max(1, min(workers or default_workers(scale), cpu))
     threads = max(1, cpu // workers)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="katha_render_", dir=str(project_dir)) as tmp:
@@ -192,11 +256,87 @@ def render_video(story: dict, timeline: dict, project_dir, out_path, *, sample: 
         audio_path = _clip_audio(project_dir / "audio" / "mix.wav", start, end,
                                  tmp_dir / "audio.wav")
         duration = (f1 - f0) / fps
+        # Mux beside the segments, then move into place: a failed render never
+        # leaves a half-written MP4 under the final name.
+        muxed = tmp_dir / "muxed.mp4"
         run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "concat", "-safe", "0",
              "-i", str(listing), "-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0",
              "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", str(SR), "-ac", "2",
-             "-t", f"{duration:.3f}", "-movflags", "+faststart", str(out_path)])
+             "-t", f"{duration:.3f}", "-movflags", "+faststart", str(muxed)])
+        if _audio_inputs(timeline_path, voice_path) != inputs:
+            raise StudioError("the audio was analysed again while this video was rendering, "
+                              "so the result was discarded; run render-video again")
+        os.replace(muxed, out_path)
     summary = media_summary(out_path)
     summary.update(path=str(out_path), sample=sample, start=start, end=end,
                    expected_frames=f1 - f0, mix=report)
+    record_render(project_dir, "sample" if sample else "full", {
+        "file": out_path.name, "sha256": file_sha256(out_path),
+        "story": script_mod.render_fingerprint(story), **inputs, "art": art,
+        "assets_dir": str(Path(assets_dir).resolve()) if assets_dir else None,
+        "fps": fps, "scale": scale, "size": [summary.get("width"), summary.get("height")],
+        "duration": summary.get("duration"), "source": timeline.get("source", {}),
+        "mix": report})
     return summary
+
+
+def _audio_inputs(timeline_path: Path, voice_path: Path) -> dict:
+    return {"timeline": file_sha256(timeline_path) if timeline_path.is_file() else None,
+            "voice": file_sha256(voice_path) if voice_path.is_file() else None}
+
+
+def read_manifest(project_dir) -> dict:
+    path = Path(project_dir) / MANIFEST_NAME
+    try:
+        manifest = read_json(path)
+    except (OSError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def record_render(project_dir, kind: str, entry: dict) -> None:
+    """Note which inputs produced an output, so later stages can tell if it is stale."""
+    manifest = read_manifest(project_dir)
+    outputs = manifest.get("outputs") if isinstance(manifest.get("outputs"), dict) else {}
+    outputs[kind] = entry
+    write_json(Path(project_dir) / MANIFEST_NAME,
+               {"schema": MANIFEST_SCHEMA, "outputs": outputs})
+
+
+def stale_reasons(project_dir, story: dict, video_path, kind: str = "full") -> list[str]:
+    """Why the rendered video no longer matches the project; empty when it is current."""
+    project_dir, video_path = Path(project_dir), Path(video_path)
+    entry = (read_manifest(project_dir).get("outputs") or {}).get(kind)
+    if not isinstance(entry, dict) or entry.get("file") != video_path.name:
+        return [f"there is no record of a finished render for {video_path.name}"]
+    reasons = []
+    if entry.get("sha256") != file_sha256(video_path):
+        reasons.append(f"{video_path.name} is not the file the last render wrote")
+    if entry.get("story") != script_mod.render_fingerprint(story):
+        reasons.append("the script or scene visuals changed after it was rendered")
+    now = _audio_inputs(project_dir / "timeline.json", project_dir / "audio" / "voice.wav")
+    if now["timeline"] is None or entry.get("timeline") != now["timeline"]:
+        reasons.append("the audio timeline changed after it was rendered")
+    if now["voice"] is None or entry.get("voice") != now["voice"]:
+        reasons.append("the voice track changed after it was rendered")
+    recorded = entry.get("art") or {}
+    repainted, redrawn = [], []
+    for scene in story["scenes"]:
+        art = recorded.get(scene["id"])
+        # A painted background edited, added or removed since the render.
+        if art != stills.art_key(story, scene, entry.get("assets_dir")):
+            repainted.append(scene["id"])
+            continue
+        try:
+            shown = read_json(project_dir / "stills" / scene["id"] / "meta.json").get("art")
+        except (OSError, ValueError):
+            continue
+        if shown != art:
+            redrawn.append(scene["id"])
+    if repainted:
+        reasons.append(f"painted backgrounds or fonts changed after it was rendered "
+                       f"({', '.join(repainted)})")
+    if redrawn:
+        reasons.append(f"scene art was re-rendered with different pictures "
+                       f"({', '.join(redrawn)})")
+    return reasons

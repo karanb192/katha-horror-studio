@@ -43,6 +43,37 @@ def find_asset(assets_dir, scene: dict) -> Path | None:
     return None
 
 
+def _painted_mode(scene: dict) -> str:
+    preset = scenes.PRESETS.get(scene.get("visual", {}).get("preset", ""))
+    return preset.painted if preset else "all"
+
+
+def used_asset(assets_dir, scene: dict) -> Path | None:
+    """The painted background that will really be drawn for this scene, if any."""
+    return None if _painted_mode(scene) == "none" else find_asset(assets_dir, scene)
+
+
+def painted_notes(story: dict, assets_dir) -> list[str]:
+    """One line per painted background, saying what it replaced and what stayed."""
+    notes = []
+    for scene in story["scenes"]:
+        asset = find_asset(assets_dir, scene)
+        if asset is None:
+            continue
+        preset = scene.get("visual", {}).get("preset", "")
+        mode = _painted_mode(scene)
+        if mode == "none":
+            notes.append(f'{scene["id"]}: {asset.name} was ignored; the `{preset}` picture is '
+                         f"its own subject and has no room to repaint")
+        elif mode == "room":
+            notes.append(f'{scene["id"]}: {asset.name} replaced the room; the generated '
+                         f"`{preset}` subject stays on top of it")
+        else:
+            notes.append(f'{scene["id"]}: {asset.name} replaced the whole generated '
+                         f"`{preset}` set, props included; paint anything the story needs")
+    return notes
+
+
 def _cover(img: Image.Image, size: tuple[int, int]) -> Image.Image:
     w, h = size
     ratio = max(w / img.width, h / img.height)
@@ -52,22 +83,34 @@ def _cover(img: Image.Image, size: tuple[int, int]) -> Image.Image:
     return resized.crop((left, top, left + w, top + h))
 
 
-def _scene_key(story: dict, scene: dict, scale: float, asset: Path | None) -> str:
+def _art_key(story: dict, scene: dict, asset: Path | None) -> str:
+    """Identity of a scene's picture at any resolution: its inputs, fonts and painting."""
     payload = {
         "v": __version__, "visual": scene.get("visual"), "mood": scene.get("mood"),
-        "style": story.get("style"), "title": story.get("title"), "scale": scale,
+        "style": story.get("style"), "title": story.get("title"),
         "story": story.get("id"), "scene": scene.get("id"),
+        # Text is baked into some layers, so a newly installed font must refresh them.
+        "fonts": fonts.identity(),
         "asset": [str(asset), asset.stat().st_mtime_ns, asset.stat().st_size] if asset else None,
     }
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:20]
 
 
+def art_key(story: dict, scene: dict, assets_dir=None) -> str:
+    """The art identity a scene would have if it were rendered now from `assets_dir`."""
+    return _art_key(story, scene, used_asset(assets_dir, scene))
+
+
+def _scene_key(story: dict, scene: dict, scale: float, asset: Path | None) -> str:
+    return f"{_art_key(story, scene, asset)}@{scale!r}"
+
+
 def render_scene(story: dict, scene: dict, out_dir, scale: float = 1.0,
                  assets_dir=None, force: bool = False) -> Path:
     """Render one scene's layers into `out_dir/<scene id>/` and return that folder."""
     scene_dir = Path(out_dir) / scene["id"]
-    asset = find_asset(assets_dir, scene)
+    asset = used_asset(assets_dir, scene)
     key = _scene_key(story, scene, scale, asset)
     meta_path = scene_dir / "meta.json"
     if not force and meta_path.is_file():
@@ -93,10 +136,13 @@ def render_scene(story: dict, scene: dict, out_dir, scale: float = 1.0,
         else:
             raw.append(Image.new("RGBA", size, (0, 0, 0, 0)))
     strength = [1.0] * len(art.layers)
+    subject = None
     if asset is not None:
         painted = _cover(open_image(asset, "RGB"), size).convert("RGBA")
         raw[0] = painted
         strength[0] = 0.45
+        if art.layers[0].keep:
+            subject = rasterize(document(art.layers[0].keep), *size)
 
     shadows: list[np.ndarray | None] = [None] * len(art.layers)
     for i, layer in enumerate(art.layers):
@@ -118,6 +164,13 @@ def render_scene(story: dict, scene: dict, out_dir, scale: float = 1.0,
                 shadow=shadows[i], strength=strength[i])
             alpha = np.asarray(img.getchannel("A"), np.float32)[..., None] / 255.0
             glow_acc = glow_acc * (1.0 - alpha) + glow
+            if i == 0 and subject is not None:
+                # The generated subject goes back over the painting, lit like normal art.
+                lit, glow = lighting.light_layer(subject, steady, flick, mood,
+                                                 texture=texture, shadow=shadows[0])
+                alpha = np.asarray(lit.getchannel("A"), np.float32)[..., None] / 255.0
+                glow_acc = glow_acc * (1.0 - alpha) + glow
+                img = Image.alpha_composite(img, lit)
         if layer.emit:
             emit = rasterize(document(layer.emit), *size)
             img = lighting.add_emissive(img, emit, 22 * scale)
@@ -142,7 +195,8 @@ def render_scene(story: dict, scene: dict, out_dir, scale: float = 1.0,
         glow_name = "glow.png"
         small.save(scene_dir / glow_name, compress_level=1)
     write_json(meta_path, {
-        "key": key, "scene_id": scene["id"], "mood": mood_name, "canvas_scale": scale,
+        "key": key, "art": _art_key(story, scene, asset), "scene_id": scene["id"],
+        "mood": mood_name, "canvas_scale": scale,
         "preset": scene.get("visual", {}).get("preset"), "layers": layer_meta,
         "glow": glow_name, "flames": art.flames, "focus": list(art.focus),
         "roi": list(art.roi), "asset": str(asset) if asset else None,
@@ -195,28 +249,64 @@ def render_keyframes(story: dict, stills_dir, scale: float = 1.0,
     return out
 
 
+SHEET_THUMB = (270, 480)
+SHEET_LABEL_H = 104
+SHEET_GAP = 18
+SHEET_HEADER = 96
+SHEET_PAD = 10
+
+
+def _fit_text(draw, text: str, max_w: float, role: str, size: int, min_size: int = 11):
+    """Shrink the font until `text` fits `max_w`; cut it with `..` only as a last resort."""
+    font = fonts.load(role, size)
+    while draw.textlength(text, font=font) > max_w and size > min_size:
+        size -= 1
+        font = fonts.load(role, size)
+    while len(text) > 3 and draw.textlength(text, font=font) > max_w:
+        text = text[:-3].rstrip() + ".."
+    return text, font
+
+
+def sheet_label_rows(draw, scene: dict, number: int, span: dict | None,
+                     max_w: float = SHEET_THUMB[0] - 2 * SHEET_PAD) -> list[tuple]:
+    """The three label rows under a keyframe as (text, font, y offset, colour).
+
+    Preset and camera/mood get a row each, and every row is measured against
+    the cell, so nothing runs into the next thumbnail.
+    """
+    stamp = (f'{fmt_time(span["start"])} to {fmt_time(span["end"])}' if span
+             else "not timed yet")
+    rows = [(f'{number:02d}  {scene["id"]}  {stamp}', 22, 8, (255, 255, 255)),
+            (str(scene.get("visual", {}).get("preset", "")), 18, 42, (160, 176, 176)),
+            (f'{scene.get("camera", "static")} | {scene.get("mood", "")}', 18, 70,
+             (160, 176, 176))]
+    return [(*_fit_text(draw, text, max_w, "body", size), y, colour)
+            for text, size, y, colour in rows]
+
+
 def contact_sheet(story: dict, keyframes: list[tuple[dict, Path]], out_path,
                   timeline: dict | None = None, columns: int = 4) -> Path:
     """One JPEG with every scene keyframe, labelled with scene number and timestamps."""
     spans = {s["id"]: s for s in (timeline or {}).get("scenes", [])}
-    thumb_w, thumb_h, label_h, gap, header = 270, 480, 78, 18, 96
+    (thumb_w, thumb_h), label_h, gap, header = (SHEET_THUMB, SHEET_LABEL_H, SHEET_GAP,
+                                                SHEET_HEADER)
     rows = (len(keyframes) + columns - 1) // columns
     width = gap + columns * (thumb_w + gap)
     height = header + rows * (thumb_h + label_h + gap) + gap
     sheet = Image.new("RGB", (width, height), (16, 20, 22))
     draw = ImageDraw.Draw(sheet)
-    title_font = fonts.load(fonts.role_for(story.get("title", ""), "display"), 44)
-    label_font = fonts.load("body", 22)
-    small_font = fonts.load("body", 18)
     total = (timeline or {}).get("duration")
-    head = story.get("title", "Contact sheet")
+    title = story.get("title", "Contact sheet")
+    head, title_font = _fit_text(draw, title, width - 2 * gap,
+                                 fonts.role_for(title, "display"), 44, 18)
     draw.text((gap, 8), head, font=title_font, fill=(255, 214, 10))
     info = f'{len(keyframes)} scenes  |  {story.get("language", "")}'
     if total:
         info += f"  |  {fmt_time(total)} total"
     else:
         info += "  |  timings appear after analyze-audio"
-    draw.text((gap, 62), info, font=label_font, fill=(190, 200, 200))
+    info, info_font = _fit_text(draw, info, width - 2 * gap, "body", 22)
+    draw.text((gap, 62), info, font=info_font, fill=(190, 200, 200))
     for i, (scene, path) in enumerate(keyframes):
         col, row = i % columns, i // columns
         x = gap + col * (thumb_w + gap)
@@ -224,17 +314,10 @@ def contact_sheet(story: dict, keyframes: list[tuple[dict, Path]], out_path,
         thumb = open_image(path, "RGB").resize((thumb_w, thumb_h), Image.LANCZOS)
         sheet.paste(thumb, (x, y))
         draw.rectangle((x, y + thumb_h, x + thumb_w, y + thumb_h + label_h), fill=(30, 36, 38))
-        span = spans.get(scene["id"])
-        stamp = (f'{fmt_time(span["start"])} to {fmt_time(span["end"])}' if span
-                 else "not timed yet")
-        draw.text((x + 10, y + thumb_h + 8), f'{i + 1:02d}  {scene["id"]}  {stamp}',
-                  font=label_font, fill=(255, 255, 255))
-        detail = (f'{scene.get("visual", {}).get("preset", "")} | '
-                  f'{scene.get("camera", "static")} | {scene.get("mood", "")}')
-        draw.text((x + 10, y + thumb_h + 42), detail[:34], font=small_font,
-                  fill=(160, 176, 176))
+        for text, font, dy, colour in sheet_label_rows(draw, scene, i + 1,
+                                                       spans.get(scene["id"])):
+            draw.text((x + SHEET_PAD, y + thumb_h + dy), text, font=font, fill=colour)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, quality=88)
     return out_path
-

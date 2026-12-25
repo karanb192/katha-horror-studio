@@ -1,8 +1,10 @@
 """Safe mixing: loudness-normalised dialogue, ducked beds and effects, peak limiting.
 
-The voice always wins. Beds (drone, heartbeat, wind, static) sit well under the
-dialogue and duck further whenever someone speaks; one-shots duck a little less
-so a stinger still lands. A lookahead limiter guarantees headroom.
+The voice always wins. Every line is first brought within a few dB of the
+others, so a whisper or a quiet export cannot sink under the effects. Beds
+(drone, heartbeat, wind, static) sit well under the dialogue and duck further
+whenever someone speaks; one-shots duck a little less so a stinger still
+lands. A lookahead limiter guarantees headroom.
 """
 
 from __future__ import annotations
@@ -25,6 +27,12 @@ BED_LEVEL_DB = {"drone": -17.0, "heartbeat": -13.0, "wind": -20.0, "radio_static
 SHOT_LEVEL_DB = {"creak": -9.0, "breath_fog": -9.0, "heavy_hit": -3.5, "knock": -6.0}
 BED_DUCK_DB = -9.0
 SHOT_DUCK_DB = -5.0
+
+# Per-line level matching: a line may sit this far from the median line, and
+# no line is pushed further than the boost or cut limit to get there.
+LINE_WINDOW_DB = 6.0
+LINE_MAX_BOOST_DB = 18.0
+LINE_MAX_CUT_DB = 12.0
 
 
 def db_to_gain(db: float) -> float:
@@ -81,13 +89,74 @@ def normalize_loudness(x: np.ndarray, target: float, sr: int = SR,
     return (np.asarray(x, np.float32) * db_to_gain(gain_db)).astype(np.float32), gain_db
 
 
-def speech_envelope(voice: np.ndarray, sr: int = SR) -> np.ndarray:
-    """0..1 'someone is speaking' control signal with fast attack, slow release."""
+def _line_slices(lines, total: int, sr: int) -> list[slice]:
+    return [slice(max(0, int(line["start"] * sr)), min(total, int(line["end"] * sr)))
+            for line in lines or []]
+
+
+def line_levels(voice: np.ndarray, lines: list[dict], sr: int = SR) -> list[float | None]:
+    """Speech level of each timeline line in dB (RMS of its voiced part), None if silent."""
+    out: list[float | None] = []
+    for span in _line_slices(lines, len(voice), sr):
+        seg = np.asarray(voice[span], np.float64)
+        if seg.size < int(0.03 * sr):
+            out.append(None)
+            continue
+        power = ndimage.uniform_filter1d(seg ** 2, int(0.03 * sr), mode="constant")
+        loud = power[power > power.max() * 0.01] if power.max() > 0 else power[:0]
+        out.append(float(10 * np.log10(loud.mean())) if loud.size and loud.mean() > 1e-12
+                   else None)
+    return out
+
+
+def match_line_levels(voice: np.ndarray, lines: list[dict], sr: int = SR
+                      ) -> tuple[np.ndarray, list[float], list[int]]:
+    """Pull every line to within LINE_WINDOW_DB of the median line level.
+
+    Returns (samples, gain in dB per line, indices of lines still too quiet).
+    Characters keep their dynamics inside the window; only outliers move, and
+    never by more than the boost or cut limit.
+    """
+    voice = np.asarray(voice, np.float32)
+    levels = line_levels(voice, lines, sr)
+    known = [level for level in levels if level is not None]
+    gains = [0.0] * len(levels)
+    quiet: list[int] = []
+    if len(known) < 2:
+        return voice, gains, quiet
+    median = float(np.median(known))
+    curve = np.zeros(len(voice), np.float32)
+    for i, (level, span) in enumerate(zip(levels, _line_slices(lines, len(voice), sr))):
+        if level is None:
+            quiet.append(lines[i]["index"])
+            continue
+        if level < median - LINE_WINDOW_DB:
+            gains[i] = float(min(LINE_MAX_BOOST_DB, median - LINE_WINDOW_DB - level))
+            if level + gains[i] < median - LINE_WINDOW_DB - 1.0:
+                quiet.append(lines[i]["index"])
+        elif level > median + LINE_WINDOW_DB:
+            gains[i] = -float(min(LINE_MAX_CUT_DB, level - median - LINE_WINDOW_DB))
+        curve[span] = gains[i]
+    if not any(gains):
+        return voice, gains, quiet
+    curve = ndimage.uniform_filter1d(curve, int(0.03 * sr))
+    return (voice * 10 ** (curve / 20.0)).astype(np.float32), gains, quiet
+
+
+def speech_envelope(voice: np.ndarray, sr: int = SR, lines: list[dict] | None = None
+                    ) -> np.ndarray:
+    """0..1 'someone is speaking' control signal with fast attack, slow release.
+
+    The level detector alone misses a line that is much quieter than the rest,
+    so timeline `lines` count as speech for their whole span as well.
+    """
     win = int(0.03 * sr)
     power = ndimage.uniform_filter1d(np.asarray(voice, np.float64) ** 2, win, mode="constant")
     rms = np.sqrt(np.maximum(power, 0.0))
     ref = np.percentile(rms[rms > 1e-5], 90) if np.any(rms > 1e-5) else 1.0
     active = (rms > ref * 0.06).astype(np.float32)
+    for span in _line_slices(lines, len(active), sr):
+        active[span] = 1.0
     # Hold through short gaps between words, then smooth both edges.
     held = ndimage.maximum_filter1d(active, int(0.28 * sr))
     return ndimage.uniform_filter1d(held, int(0.12 * sr)).astype(np.float32)
@@ -164,12 +233,14 @@ def build_effects(timeline: dict, sr: int = SR) -> tuple[np.ndarray, np.ndarray]
 def mix_story(voice: np.ndarray, timeline: dict, sr: int = SR) -> tuple[np.ndarray, dict]:
     """Full soundtrack for a timeline. Returns (mono mix, report)."""
     total = int(round(timeline["duration"] * sr))
+    lines = timeline.get("lines", [])
     dialogue = np.zeros(total, np.float32)
     dialogue[:min(total, len(voice))] = voice[:total]
+    dialogue, line_gains, quiet_lines = match_line_levels(dialogue, lines, sr)
     dialogue, voice_gain_db = normalize_loudness(dialogue, DIALOGUE_LUFS, sr)
     # Tame stray peaks so normalising a quiet take cannot clip on its own.
     dialogue = limit(dialogue, CEILING, sr)
-    envelope = speech_envelope(dialogue, sr)
+    envelope = speech_envelope(dialogue, sr, lines)
     beds, shots = build_effects(timeline, sr)
     ref = db_to_gain(DIALOGUE_LUFS + 14.0)
     beds_d = duck(beds * ref, envelope, BED_DUCK_DB)
@@ -184,6 +255,13 @@ def mix_story(voice: np.ndarray, timeline: dict, sr: int = SR) -> tuple[np.ndarr
     if len(final) > fade * 2:
         final[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32) ** 2
     speaking = envelope > 0.6
+    balance = []
+    for line, gain, span in zip(lines, line_gains, _line_slices(lines, total, sr)):
+        mask = np.zeros(total, bool)
+        mask[span] = True
+        balance.append({"index": line["index"], "gain_db": round(gain, 2),
+                        "voice_over_effects_db": round(_ratio_db(dialogue, effects, mask), 2)})
+    worst = min(balance, key=lambda row: row["voice_over_effects_db"], default=None)
     report = {
         "duration": round(len(final) / sr, 3),
         "peak": round(float(np.max(np.abs(final))), 4),
@@ -193,7 +271,13 @@ def mix_story(voice: np.ndarray, timeline: dict, sr: int = SR) -> tuple[np.ndarr
         "dialogue_gain_db": round(voice_gain_db, 2),
         "speech_seconds": round(float(np.mean(speaking)) * len(final) / sr, 2),
         "voice_over_effects_db": round(_ratio_db(dialogue, effects, speaking), 2),
+        "worst_line": worst["index"] if worst else None,
+        "worst_line_voice_over_effects_db": worst["voice_over_effects_db"] if worst else None,
+        "line_balance": balance,
+        "quiet_lines": quiet_lines,
         "clipped_samples": int(np.sum(np.abs(final) >= 0.999)),
+        "source_clipped_samples": int((timeline.get("voice") or {})
+                                      .get("source_clipped_samples", 0)),
         "sfx_cues": len(timeline.get("sfx_cues", [])),
     }
     return final, report
@@ -204,7 +288,7 @@ def _ratio_db(a: np.ndarray, b: np.ndarray, mask: np.ndarray) -> float:
         return 0.0
     ra = float(np.sqrt(np.mean(a[mask] ** 2)) + 1e-9)
     rb = float(np.sqrt(np.mean(b[mask] ** 2)) + 1e-9)
-    return 20 * np.log10(ra / rb)
+    return float(20 * np.log10(ra / rb))
 
 
 def render_mix(project_dir, voice: np.ndarray, timeline: dict, sr: int = SR) -> dict:

@@ -238,17 +238,17 @@ def write_upload_kit(story: dict, project_dir, timeline: dict | None = None,
     project_dir = Path(project_dir)
     out_path = Path(out_path or project_dir / "upload_kit.txt")
     copy = upload_copy(story)
-    for field, value in (("title", " ".join(copy["titles"])),
-                         ("description", copy["description"]),
-                         ("pinned comment", copy["pinned_comment"]),
-                         ("hashtags", " ".join(copy["hashtags"]))):
-        if script_mod.TRUE_STORY_RE.search(value):
+    for field, values in (("title", copy["titles"]), ("description", [copy["description"]]),
+                          ("pinned comment", [copy["pinned_comment"]]),
+                          ("hashtags", copy["hashtags"])):
+        if any(script_mod.claims_true(value) for value in values):
             raise StudioError(f"upload kit {field} calls the story true or real; it is "
                               f"original fiction")
     source = (timeline or {}).get("source", {})
+    # The label is fixed. A story file cannot swap it for a true-story badge.
     out = [f'UPLOAD KIT: {story.get("title", "")}',
-           f'Label: {story.get("fiction_label", FICTION_LABEL)} '
-           f'({story.get("language", "")}, {story.get("style", "")})', ""]
+           f'Label: {FICTION_LABEL} ({story.get("language", "")}, {story.get("style", "")})',
+           ""]
     if video:
         out.append(f'Video: {video.get("width")}x{video.get("height")}, '
                    f'{fmt_time(video.get("duration", 0))}, {video.get("video_codec")} + '
@@ -274,9 +274,20 @@ def write_upload_kit(story: dict, project_dir, timeline: dict | None = None,
         "Open thumbnail.jpg at phone size. The hook text must be readable in one glance.",
         "Captions sit inside the Reels and Shorts safe zone. If you add platform stickers, "
         "keep them off the lower third.",
-        "Post natively: upload the MP4 as it is (1080x1920, H.264 + AAC); do not re-export "
-        "through an editor that recompresses it.",
     ]
+    size = (video.get("width"), video.get("height")) if video else COVER_SIZE
+    checks.append(f"Post natively: upload the MP4 as it is ({size[0]}x{size[1]}, H.264 + "
+                  f"AAC); do not re-export through an editor that recompresses it.")
+    for note in (timeline or {}).get("warnings", []):
+        checks.insert(0, f"Audio note: {note}")
+    if (mix_report or {}).get("quiet_lines"):
+        quiet = ", ".join(f"{i:02d}" for i in mix_report["quiet_lines"])
+        checks.insert(0, f"Line(s) {quiet} are far quieter than the rest, even after level "
+                         f"matching. Export those lines louder and run analyze-audio again.")
+    if video and (size != COVER_SIZE or video.get("fps", 30) < 24):
+        checks.insert(0, f'THIS IS A DRAFT RENDER ({size[0]}x{size[1]}, '
+                         f'{video.get("fps", 0):.0f} fps). Render again with the default '
+                         f"--scale and --fps (1080x1920, 30 fps) before you upload.")
     if source.get("mode") == "fallback":
         checks.insert(0, "THIS RENDER USES THE PLACEHOLDER NARRATION. Record or generate a "
                          "real voiceover, run analyze-audio with it and render again before "
@@ -298,7 +309,7 @@ def build_package(story: dict, project_dir, video_path, thumbnail_path, kit_path
     for path in (video_path, Path(thumbnail_path), Path(kit_path)):
         if not path.is_file():
             raise StudioError(f"cannot package: {path.name} is missing")
-    zip_path = project_dir / f'{story.get("slug", "story")}_package.zip'
+    zip_path = project_dir / f"{script_mod.safe_slug(story)}_package.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.write(video_path, video_path.name, compress_type=zipfile.ZIP_STORED)
         for path in (Path(thumbnail_path), Path(kit_path), *[Path(p) for p in extra]):

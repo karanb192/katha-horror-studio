@@ -1,13 +1,14 @@
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from katha_studio import fonts, script
-from katha_studio.util import open_image, read_json
+from katha_studio import fonts, script, studio
+from katha_studio.util import StudioError, open_image, read_json, write_json
 from katha_studio.visuals import captions, characters, compose, lighting, scenes, stills
 from katha_studio.visuals.svg import document, rasterize
 
@@ -44,6 +45,20 @@ class PresetTests(unittest.TestCase):
             self.assertEqual(len(art.roi), 4)
             for light in art.lights:
                 self.assertIn(light["kind"], lighting.LIGHT_COLORS)
+
+    def test_painted_mode_matches_what_each_preset_keeps(self):
+        ctx = {"seed": "t", "style": "indian_village", "title": "Test", "language": "english"}
+        for name, info in scenes.PRESETS.items():
+            self.assertIn(info.painted, scenes.PAINTED_MODES, name)
+            art = scenes.build({"preset": name}, ctx)
+            keep = art.layers[0].keep
+            self.assertEqual(bool(keep), info.painted == "room", name)
+            if keep:
+                self.assertIn(keep, art.layers[0].svg, name)
+        for name in ("hands_lift_cloth", "mirror_reflection", "sleeping_cot", "braid_back"):
+            self.assertEqual(scenes.PRESETS[name].painted, "room")
+        self.assertEqual(scenes.PRESETS["fog_glass"].painted, "none")
+        self.assertEqual(scenes.PRESETS["closeup"].painted, "all")
 
     def test_unknown_preset_raises(self):
         with self.assertRaises(KeyError):
@@ -219,6 +234,88 @@ class SceneRenderTests(unittest.TestCase):
         self.assertEqual(stills.find_asset(assets, self.story["scenes"][0]),
                          assets / "mirror_covered.jpg")
 
+    def test_painted_room_keeps_the_subject_that_lives_in_the_backdrop(self):
+        painted = self.tmp / "painted_rooms"
+        painted.mkdir()
+        magenta = (230, 40, 230)
+        flagship = script.scaffold("dadi-aaina", "hinglish")
+        wanted = ("mirror_reflection", "sleeping_cot", "hands_lift_cloth")
+        for preset in wanted:
+            Image.new("RGB", (540, 960), magenta).save(painted / f"{preset}.png")
+        Image.new("RGB", (540, 960), magenta).save(painted / "fog_glass.png")
+
+        def is_magenta(a) -> np.ndarray:
+            return (a[..., 0] > a[..., 1] * 1.6) & (a[..., 2] > a[..., 1] * 1.6)
+        for preset in wanted:
+            scene = next(s for s in flagship["scenes"] if s["visual"]["preset"] == preset)
+            plain = arr(open_image(stills.render_scene(
+                flagship, scene, self.tmp / "rooms_plain", SCALE) / "bg.png"))
+            folder = stills.render_scene(flagship, scene, self.tmp / "rooms_painted", SCALE,
+                                         assets_dir=painted)
+            self.assertTrue(read_json(folder / "meta.json")["asset"].endswith(f"{preset}.png"))
+            mixed = arr(open_image(folder / "bg.png"))
+            room = is_magenta(mixed)
+            self.assertGreater(room.mean(), 0.08, f"{preset}: the painted room shows")
+            self.assertGreater((~room).mean(), 0.1, f"{preset}: the subject is still there")
+            # Where the subject sits, the picture is the generated one, pixel for pixel.
+            diff = np.abs(mixed - plain).max(axis=2)
+            self.assertLess(np.median(diff[~room]), 2.0, preset)
+            self.assertGreater(plain[~room].std(), 12.0, f"{preset}: the subject has detail")
+        fog = next(s for s in flagship["scenes"] if s["visual"]["preset"] == "fog_glass")
+        self.assertIsNone(stills.used_asset(painted, fog))
+        folder = stills.render_scene(flagship, fog, self.tmp / "rooms_painted", SCALE,
+                                     assets_dir=painted)
+        self.assertIsNone(read_json(folder / "meta.json")["asset"])
+        self.assertFalse(is_magenta(arr(open_image(folder / "bg.png"))).mean() > 0.01)
+        notes = stills.painted_notes(flagship, painted)
+        by_scene = {note.split(":")[0]: note for note in notes}
+        self.assertIn("ignored", by_scene[fog["id"]])
+        for preset in wanted:
+            scene = next(s for s in flagship["scenes"] if s["visual"]["preset"] == preset)
+            self.assertIn("subject stays", by_scene[scene["id"]])
+        self.assertEqual(stills.painted_notes(flagship, None), [])
+        Image.new("RGB", (64, 64), magenta).save(painted / "closeup.png")
+        self.assertTrue(any("whole generated" in n for n in
+                            stills.painted_notes(flagship, painted)))
+
+    def test_stills_cache_follows_the_fonts(self):
+        scene = self.story["scenes"][3]
+        before = stills._scene_key(self.story, scene, SCALE, None)
+        real = fonts.identity
+        try:
+            fonts.identity = lambda: dict(real(), display="/somewhere/NewFont.ttf")
+            self.assertNotEqual(stills._scene_key(self.story, scene, SCALE, None), before)
+        finally:
+            fonts.identity = real
+        self.assertEqual(stills._scene_key(self.story, scene, SCALE, None), before)
+        self.assertNotEqual(stills._scene_key(self.story, scene, 0.5, None), before)
+        self.assertEqual(stills._art_key(self.story, scene, None),
+                         read_json(self.dirs[scene["id"]] / "meta.json")["art"])
+
+    def test_contact_sheet_labels_fit_their_cells(self):
+        draw = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+        room = stills.SHEET_THUMB[0] - 2 * stills.SHEET_PAD
+        longest_id = "s" + "0" * 23
+        for preset in scenes.PRESETS:
+            for camera in compose.CAMERAS:
+                for mood in lighting.MOODS:
+                    scene = {"id": longest_id, "visual": {"preset": preset}, "camera": camera,
+                             "mood": mood}
+                    rows = stills.sheet_label_rows(draw, scene, 60,
+                                                   {"start": 599.9, "end": 600.0})
+                    self.assertEqual([row[0] for row in rows[1:]],
+                                     [preset, f"{camera} | {mood}"])
+                    self.assertIn(longest_id, rows[0][0])
+                    for text, font, y, _ in rows:
+                        self.assertLessEqual(draw.textlength(text, font=font), room, text)
+                        box = draw.textbbox((0, y), text, font=font)
+                        self.assertLessEqual(box[3], stills.SHEET_LABEL_H, text)
+        ys = [row[2] for row in rows]
+        self.assertEqual(ys, sorted(set(ys)))
+        text, font = stills._fit_text(draw, "x" * 200, room, "body", 18)
+        self.assertLessEqual(draw.textlength(text, font=font), room)
+        self.assertTrue(text.endswith(".."))
+
     def test_contact_sheet_shows_every_scene(self):
         timeline = {"duration": 9.0, "scenes": [
             {"id": s["id"], "start": i * 2.25, "end": (i + 1) * 2.25}
@@ -231,16 +328,20 @@ class SceneRenderTests(unittest.TestCase):
                                      columns=4)
         img = open_image(sheet)
         self.assertEqual(img.format, "JPEG")
-        self.assertEqual(img.size, (18 + 4 * 288, 96 + 576 + 18))
+        cell_h = 480 + stills.SHEET_LABEL_H + 18
+        self.assertEqual(img.size, (18 + 4 * 288, 96 + cell_h + 18))
         pixels = arr(img)
         for col in range(4):
             x = 18 + col * 288
             self.assertGreater(pixels[96:576, x:x + 270].std(), 10, f"thumb {col} is blank")
-            label = pixels[96 + 480:96 + 558, x:x + 270]
+            label = pixels[96 + 480:96 + 480 + stills.SHEET_LABEL_H, x:x + 270]
             self.assertGreater((label.min(axis=2) > 200).sum(), 150, f"label {col} is empty")
+            # Nothing is drawn in the gutter between this cell and the next one.
+            gutter = pixels[96 + 480:96 + 480 + stills.SHEET_LABEL_H, x + 271:x + 287]
+            self.assertLess(gutter.max(), 60, f"label {col} spills into the gutter")
         untimed = stills.contact_sheet(self.story, frames, self.tmp / "sheet2.jpg", None,
                                        columns=2)
-        self.assertEqual(open_image(untimed).size, (18 + 2 * 288, 96 + 2 * 576 + 18))
+        self.assertEqual(open_image(untimed).size, (18 + 2 * 288, 96 + 2 * cell_h + 18))
 
 
 class CaptionTests(unittest.TestCase):
@@ -269,6 +370,34 @@ class CaptionTests(unittest.TestCase):
             self.assertAlmostEqual(x + img.width / 2, 540, delta=3)
         small, (sx, sy) = captions.caption_image("KAPDA MAT HATANA", (), 270, 480)
         self.assertLessEqual(sx + small.width, 270 * captions.SAFE_RIGHT + 1)
+
+    def assert_in_safe_zone(self, text, highlights, size):
+        left, top, right, bottom = captions.safe_zone(*size)
+        img, (x, y) = captions.caption_image(text, tuple(highlights), *size)
+        self.assertGreaterEqual(x, left, (text, size))
+        self.assertGreaterEqual(y, top, (text, size))
+        self.assertLessEqual(x + img.width, right, (text, size))
+        self.assertLessEqual(y + img.height, bottom, (text, size))
+        self.assertGreater(np.asarray(img)[..., 3].max(), 200, (text, size))
+        return img
+
+    def test_captions_fit_at_every_supported_render_scale(self):
+        sizes = [stills.output_size(scale) for scale in (0.2, 0.25, 0.5, 1.0, 1.5)]
+        self.assertEqual(sizes[0], (216, 384))
+        longest = "THEWHISPERINGSHADOWSOFMIDNIGHT"
+        self.assertEqual(len(longest), captions.MAX_CHUNK_CHARS)
+        for size in sizes:
+            for text in (longest, "W" * captions.MAX_CHUNK_CHARS, "WWWWWW MMMMMM WWWWWW MMMMMM",
+                         "दरवाज़ेखटखटातेहैंआईनेमेंदादीथी", "BHAAG!"):
+                self.assert_in_safe_zone(text, (), size)
+        for lang in script.LANGUAGES:
+            for line in script.story_lines(script.scaffold("dadi-aaina", lang)):
+                for chunk in captions.split_chunks(line["caption"]):
+                    for size in (sizes[0], sizes[3]):
+                        self.assert_in_safe_zone(chunk, line["highlight"], size)
+        # Normal captions are not shrunk by the new floor: full size at 1080 wide.
+        big = self.assert_in_safe_zone("BHAAG!", (), (1080, 1920))
+        self.assertGreater(big.height, 1080 * captions.CAPTION_SIZE)
 
     def test_white_text_yellow_keywords_dark_outline(self):
         img, _ = captions.caption_image("EK HI AAINA THA", ("AAINA",), *self.SIZE)
@@ -314,8 +443,42 @@ class CaptionTests(unittest.TestCase):
         self.assertEqual(fonts.role_for("आईना"), "devanagari")
         self.assertEqual(fonts.role_for("AAINA"), "display")
         if fonts.can_shape_devanagari():
+            # Yellow pixels alone would also come from missing-glyph boxes, so the
+            # font has to pass the glyph check and different words must draw differently.
+            self.assertTrue(fonts.covers_devanagari(fonts.font_path("devanagari")))
             img = captions.draw_text_block("दादी *रो रही थी*", 900, 96)
             self.assertGreater(self.colours(img)[0], 1000)
+            other = captions.draw_text_block("माँ ने *मना किया*", 900, 96)
+            self.assertNotEqual(img.tobytes(), other.tobytes())
+
+    def test_a_font_without_devanagari_is_not_accepted(self):
+        latin_only = next((p for p in fonts._COMMON_FILES if os.path.exists(p)
+                           and "dejavu" in p.lower()), None)
+        if latin_only is None:
+            self.skipTest("no Latin-only DejaVu font on this machine")
+        self.assertFalse(fonts.covers_devanagari(latin_only))
+        self.assertFalse(fonts.covers_devanagari("/nonexistent/font.ttf"))
+        hindi = script.scaffold("dadi-aaina", "hindi")
+        project = Path(tempfile.mkdtemp(prefix="katha_test_font_"))
+        try:
+            write_json(studio.story_path(project), hindi)
+            os.environ["KATHA_FONT_DEVANAGARI"] = latin_only
+            fonts.reset_cache()
+            self.assertEqual(fonts.font_path("devanagari"), latin_only)
+            self.assertFalse(fonts.can_shape_devanagari())
+            self.assertIn("KATHA_FONT_DEVANAGARI", fonts.devanagari_problem())
+            with self.assertRaises(StudioError) as ctx:
+                studio.render_stills(project, scale=0.2)
+            self.assertIn("Devanagari", str(ctx.exception))
+            self.assertFalse((project / "stills").exists(), "failed before drawing anything")
+            # Hinglish text needs no Devanagari font, so that story still renders.
+            write_json(studio.story_path(project), short_story())
+            self.assertEqual(studio.render_stills(project, scale=0.2)["scenes"], 4)
+        finally:
+            os.environ.pop("KATHA_FONT_DEVANAGARI", None)
+            fonts.reset_cache()
+            captions.caption_image.cache_clear()
+            shutil.rmtree(project, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,9 @@ work/
 *.mp4
 *_package.zip
 
+# Your own recordings and painted backgrounds (keep them out of the repo)
+input/
+
 # Python
 __pycache__/
 *.pyc

@@ -17,8 +17,10 @@ check_tools() {
   for tool in ffmpeg ffprobe; do
     command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool is required" >&2; exit 1; }
   done
-  "$PYTHON" -c "import PIL, numpy, scipy, cairosvg" 2>/dev/null || {
-    echo "error: Python needs Pillow, numpy, scipy and cairosvg" >&2; exit 1; }
+  # The import error itself is printed: it names the module or library that is missing.
+  "$PYTHON" -c "import PIL, numpy, scipy, cairosvg" || {
+    echo "error: $PYTHON could not import Pillow, numpy, scipy and cairosvg (see above)" >&2
+    exit 1; }
 }
 
 run_tests() {

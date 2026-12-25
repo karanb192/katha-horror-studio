@@ -592,7 +592,7 @@ def _braid(points: list[Point], w0: float, w1: float) -> str:
 
 
 @preset("braid_back", "Old woman sitting with her back to us, grey braid trailing on the floor",
-        params="length: long|very_long, moving:bool")
+        params="length: long|very_long, moving:bool", painted="room")
 def braid_back(p: dict, ctx: dict) -> SceneArt:
     seed = ctx.get("seed", "s")
     very = p.get("length") == "very_long"
@@ -644,7 +644,7 @@ def braid_back(p: dict, ctx: dict) -> SceneArt:
     path = spine + tail + (lift if _flag(p, "moving") else rest)
     braid = _braid(path, 46, 26 if very else 30)
     return SceneArt(
-        [Layer("bg", bg + body + neck + head + braid)],
+        [Layer("bg", bg + body + neck + head + braid, keep=body + neck + head + braid)],
         lights=[_diya_light(*niche_flame, power=0.85, r=460),
                 {"kind": "lamp", "x": 860, "y": 860, "r": 480, "power": 0.4}],
         flames=[_flame(*niche_flame, scale=1.25)], focus=(520, 700), roi=(80, 210, 1030, 1240))

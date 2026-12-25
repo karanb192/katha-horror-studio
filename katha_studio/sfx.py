@@ -198,11 +198,20 @@ def heavy_hit(duration: float = 2.6, seed: int = 7) -> np.ndarray:
     return _norm(_fade(np.tanh(out * 1.3), 0.0, 0.5))
 
 
-def knock(count: int = 3, gap: float = 0.34, seed: int = 8) -> np.ndarray:
+KNOCK_GAP = 0.34
+KNOCK_LEN = 0.3
+
+
+def knock_span(count: int = 3, gap: float = KNOCK_GAP) -> float:
+    """Seconds from the first knock's onset until the last one has died away."""
+    return gap * (max(1, int(count)) - 1) + KNOCK_LEN
+
+
+def knock(count: int = 3, gap: float = KNOCK_GAP, seed: int = 8) -> np.ndarray:
     """Dull knuckle knocks on wood, as if from the other side of a mirror."""
     rs = _rng(seed)
     count = max(1, min(int(count), 8))
-    one_len = 0.3
+    one_len = KNOCK_LEN
     n = int((gap * (count - 1) + one_len + 0.3) * SR)
     out = np.zeros(n, np.float32)
     for k in range(count):

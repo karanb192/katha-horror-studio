@@ -22,6 +22,7 @@ SAFE_TOP = 0.58
 SAFE_BOTTOM = 0.80
 CAPTION_CENTER_Y = 0.70
 CAPTION_SIZE = 0.088
+CAPTION_MIN_SIZE = 0.02  # smallest caption font, as a fraction of the frame width
 
 MAX_CHUNK_WORDS = 5
 MAX_CHUNK_CHARS = 30
@@ -103,8 +104,6 @@ def draw_text_block(text: str, max_width: int, size: int, max_lines: int = 2,
     """Render outlined, shadowed text into a tight transparent RGBA image."""
     words = parse_words(text, highlights)
     role = fonts.role_for(text)
-    if role == "devanagari" and not fonts.can_shape_devanagari():
-        role = "display"
     probe = ImageDraw.Draw(Image.new("L", (8, 8)))
     if role == "devanagari":
         # Devanagari faces sit smaller on the em square than condensed Latin caps.
@@ -184,18 +183,26 @@ def caption_cues(story_lines: list[dict], timed_lines: list[dict]) -> list[Capti
 def caption_image(text: str, highlights: tuple[str, ...], frame_w: int, frame_h: int
                   ) -> tuple[Image.Image, tuple[int, int]]:
     """Caption sprite and its top-left position, guaranteed inside the safe zone."""
-    max_w = int(frame_w * (SAFE_RIGHT - SAFE_LEFT))
-    max_h = int(frame_h * (SAFE_BOTTOM - SAFE_TOP))
+    left, top, right, bottom = safe_zone(frame_w, frame_h)
+    max_w, max_h = right - left, bottom - top
     size = int(frame_w * CAPTION_SIZE)
-    img = draw_text_block(text, max_w, size, max_lines=2, highlights=highlights)
-    while (img.width > max_w or img.height > max_h) and size > 20:
-        size = int(size * 0.9)
-        img = draw_text_block(text, max_w - 8, size, max_lines=2, highlights=highlights)
+    floor = max(6, int(frame_w * CAPTION_MIN_SIZE))
+    img = draw_text_block(text, max_w, size, max_lines=2, highlights=highlights,
+                          min_size=floor)
+    while (img.width > max_w or img.height > max_h) and size > floor:
+        size = max(floor, int(size * 0.9))
+        img = draw_text_block(text, max_w - 8, size, max_lines=2, highlights=highlights,
+                              min_size=floor)
+    if img.width > max_w or img.height > max_h:
+        # One unbreakable word can be too wide even at the smallest font: scale the sprite.
+        ratio = min(max_w / img.width, max_h / img.height)
+        img = img.resize((max(1, int(img.width * ratio)), max(1, int(img.height * ratio))),
+                         Image.LANCZOS)
     center_x = frame_w * (SAFE_LEFT + SAFE_RIGHT) / 2
     x = int(center_x - img.width / 2)
     y = int(frame_h * CAPTION_CENTER_Y - img.height / 2)
-    x = max(int(frame_w * SAFE_LEFT), min(x, int(frame_w * SAFE_RIGHT) - img.width))
-    y = max(int(frame_h * SAFE_TOP), min(y, int(frame_h * SAFE_BOTTOM) - img.height))
+    x = max(left, min(x, right - img.width))
+    y = max(top, min(y, bottom - img.height))
     return img, (x, y)
 
 

@@ -26,7 +26,7 @@ Run every command from this skill's folder (the one that holds `katha_studio/`).
 ## Step 0: check the tools (once)
 
 ```bash
-python3 -c "import PIL, numpy, scipy, cairosvg; print('python ok')" && ffmpeg -version | head -1
+python3 -c "import PIL, numpy, scipy, cairosvg; print('python ok')" && ffmpeg -version | head -1 && ffprobe -version | head -1
 ```
 
 If this fails, tell the creator what is missing and stop.
@@ -85,6 +85,10 @@ Fix every error it prints. Then show the creator the script as a simple table (s
 speaker, line, caption) and ask: **"Approve this script, or tell me what to change?"**
 Do not continue until they approve.
 
+The `language` line in `script.md` decides the language. If you pass `--lang` it has
+to agree with that line. When a draft said the lines need translation, delete the
+`> TODO:` line once every line and caption is translated.
+
 ## Step 4: voiceover
 
 Give the creator `work/<id>/voiceover.txt`. It lists every line, numbered, ready to
@@ -97,11 +101,19 @@ Ask which of these they will send back:
 | A folder of clips named `01.wav`, `02.mp3`, ... (one per line) | `python3 -m katha_studio analyze-audio work/<id> --audio <folder>` |
 | Nothing yet | `python3 -m katha_studio analyze-audio work/<id> --fallback` |
 
-The command measures the real duration and every pause, aligns each line to the
-audio, applies the behind-glass filter to tagged lines and writes `timeline.json`.
+Save what they send under `input/` (git ignores it). The command measures the real
+duration and every pause, aligns each line to the audio, applies the behind-glass
+filter to tagged lines and writes `timeline.json`.
 
+- Read every `Warning:` line to the creator. They cover a clipped recording, extra
+  clips that were ignored, and knocks that have no room before the next line.
 - Lines marked `(estimated: no clear pause)` had no pause to snap to. Tell the
   creator which ones; a per-line clip folder fixes it.
+- Lines marked `(check: the pauses can be read two ways)` may be cut in the wrong
+  place, for example when a long dramatic pause sits inside a line. Ask the creator
+  to watch those captions in the sample, or to send one clip per line.
+- A silent file, two clips with the same number, or a recording too short for the
+  script stops the command with the file and line named. Fix that file and run again.
 - `--fallback` is a placeholder voice (speech-paced formant babble, or a local TTS
   if one is installed). It is for building and previewing only. Say this clearly.
 - Tell the creator to leave a real pause between lines when recording a single take.
@@ -117,12 +129,19 @@ preset, camera and mood. Look at it yourself first and fix anything broken. Ask:
 **"Any scene you want changed? Give me the scene number."**
 
 To change a scene, edit its line in `script.md` (preset, camera, mood, `@visual`
-params), adopt the script again and re-run `render-stills`. If the script text
-changed, re-run `analyze-audio` too.
+params), adopt the script again and re-run `render-stills`. Captions, camera, mood
+and pictures need nothing else. Anything that shapes the sound does: spoken text,
+speaker, `fx=`, `pause=`, `@hold`, sound cues, scene order. The next command then
+stops with `timeline.json does not match story.json` and names the scenes; re-run
+`analyze-audio` with the same audio.
 
 Painted backgrounds: if the creator has their own art, put files named
 `<scene id>.png` or `<preset>.png` in a folder and add `--assets-dir <folder>` to
-`render-stills` and `render-video`. Characters, lighting and captions stay on top.
+`render-stills` and `render-video`. Read out the `Painted:` lines: for most presets
+the file replaces the whole generated set, for `mirror_reflection`,
+`hands_lift_cloth`, `sleeping_cot` and `braid_back` it replaces the room and the
+generated subject stays, and `fog_glass` ignores it.
+`python3 -m katha_studio topics --presets` lists the mode of every preset.
 
 ## Step 6: sample, then approval (gate 3)
 
@@ -130,9 +149,10 @@ Painted backgrounds: if the creator has their own art, put files named
 python3 -m katha_studio render-video work/<id> --sample
 ```
 
-This renders `sample.mp4`, a 14 to 20 second vertical preview that ends on a scene
-cut. Send it and ask: **"Should I make the full video in this style, or change
-something first?"** Tell them what is still to come in the rest of the story.
+This renders `sample.mp4`, a 14 to 20 second vertical preview. It ends on a scene
+cut when one falls in that window, otherwise at 16 seconds. Send it and ask:
+**"Should I make the full video in this style, or change something first?"** Tell
+them what is still to come in the rest of the story.
 
 ## Step 7: full render, thumbnail, upload kit, ZIP
 
@@ -153,21 +173,26 @@ Deliver all of these from `work/<id>/`:
 Then say, in this order:
 
 1. What you verified: frame size, duration, caption positions, mix levels from the
-   printed `Mix:` line (voice above effects, zero clipped samples).
+   printed `Mix:` line (voice above effects, zero clipped samples) and the quietest
+   line it names. Pass on every `Warning:` line.
 2. What you could not verify: you cannot hear it. Ask them to watch once with sound
    for caption sync and mix balance.
 3. The licence note: check the voice tool's commercial terms before monetising.
 4. If the placeholder voice was used, the video is not ready to upload.
 
 If they want a change, ask for the timestamp and what is wrong, fix that scene and
-render again.
+render again. `package` only accepts a full video rendered from the script, audio
+and scene art as they are now; after any change, run `render-video` again first.
 
 ## Speed options
 
-- `--scale 0.5 --fps 15` on `render-stills` and `render-video` gives a fast draft.
-  Use the same `--scale` for both. Final renders use the defaults.
+- `--scale 0.5` on `render-stills` and `--scale 0.5 --fps 15` on `render-video` give
+  a fast draft. Use the same `--scale` for both. Final renders use the defaults; the
+  upload kit marks a draft as a draft.
 - `python3 -m katha_studio run-all --topic <id> --lang <lang> --out work/<id>` runs
-  every step with no approvals. Use it only for demos and tests.
+  every step with no approvals. Use it only for demos and tests. It refuses a folder
+  that already has a script: add `--resume` to carry on with that script, or
+  `--force` to throw it away.
 
 ## Script vocabulary
 
@@ -177,7 +202,7 @@ render again.
 | camera | `static`, `zoom_in`, `zoom_out`, `slow_push`, `pan_up`, `pan_down`, `pan_left`, `pan_right`, `shake` |
 | mood | `diya_warm`, `mirror_cold`, `reveal_flash`, `dark_dread`, `moon_blue` |
 | sfx | beds: `drone`, `heartbeat`, `wind`, `radio_static`; one-shots: `creak`, `breath_fog`, `heavy_hit`, `knock` |
-| sfx timing | `knock@1.2` (seconds into the scene) or `knock@after_line` |
+| sfx timing | `knock@1.2` (seconds into the scene) or `knock@after_line`; optional count and level: `knock@after_line x2 -6dB` |
 | overlays | `fog`, `shake`, `flash` |
 | voice fx | `behind_glass`, `radio` |
 | voices | `narrator`, `female`, `female_low`, `elder_female`, `male`, `elder_male`, `child` |
@@ -199,8 +224,15 @@ A silent final scene uses `@hold 2.4` and has no lines.
 
 - `script is not valid`: the message lists each problem with its scene and line. Fix
   them in `script.md` and adopt it again.
-- `timeline.json does not match story.json`: the script changed after the audio was
-  analysed. Re-run `analyze-audio`.
-- `is missing clips for line(s)`: the clip folder needs one numbered file per line.
-- Devanagari captions look wrong: no Devanagari font was found. Use Hinglish captions
-  or install a Devanagari font.
+- `timeline.json does not match story.json`: something that shapes the sound changed
+  after the audio was analysed. Re-run `analyze-audio` with the same audio.
+- `is out of date` from `package`: the full video was made before the last change to
+  the script, audio or scene art. Run `render-video` again, then `package`.
+- `already exists` from `run-all`: the folder has a script. Use `--resume` or `--force`.
+- `is missing clips for line(s)` or `more than one clip for the same line`: the clip
+  folder needs exactly one numbered file per line.
+- `is silent` or `the audio does not fit the script`: the file has no voice, or is
+  too short for the lines. Ask for a new export.
+- `no font with Devanagari letters was found`: install a Devanagari font or set
+  `KATHA_FONT_DEVANAGARI`, or use Hinglish captions. The studio stops here on purpose
+  so Hindi text is never drawn as empty boxes.
