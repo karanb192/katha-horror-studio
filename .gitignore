@@ -1,0 +1,28 @@
+# Rendered output
+demo_out/
+projects/
+work/
+*.mp4
+*_package.zip
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Local agent config and notes
+CLAUDE.md
+AGENTS.md
+STATE.md
